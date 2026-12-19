@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ArrowLeft,
@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   CheckSquare,
   ChevronRight,
+  Clock,
   Copy,
   Edit3,
   ExternalLink,
@@ -20,23 +21,29 @@ import {
   FolderTree,
   GitBranch,
   Layers,
+  LayoutGrid,
+  List,
   Lock,
   PackageCheck,
   Plus,
   RefreshCw,
+  Save,
   Search,
   Star,
   Trash2,
+  Undo2,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   ipc,
   type DeliveryWithFiles,
+  type FolderStats,
   type FsEntry,
   type ProjectLocationRecord,
   type SearchHit,
   type VersionGroupWithMembers,
 } from "@/lib/ipc";
+import { collectRelativeFolderTree } from "@/lib/fsHelpers";
 import {
   basename,
   formatBytes,
@@ -47,20 +54,29 @@ import {
 } from "@/lib/format";
 import { useProjectStore } from "@/stores/useProjectStore";
 import { useFileStore } from "@/stores/useFileStore";
+import { useTodoStore } from "@/stores/useTodoStore";
+import { useKnowledgeStore } from "@/stores/useKnowledgeStore";
 import { useUiStore } from "@/stores/useUiStore";
 import { Button } from "@/components/ui/Button";
+import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
 import { Dialog } from "@/components/ui/Dialog";
 import { Input, Select, Textarea } from "@/components/ui/Input";
 import { FileTypeIcon } from "@/components/FileTypeIcon";
+import { FileThumb } from "@/components/FileThumb";
 import { ProjectFormDialog } from "@/components/ProjectFormDialog";
 import { ProjectCanvas } from "@/features/canvas/ProjectCanvas";
 import { TodoBoard } from "@/pages/TodosPage";
 
-type DetailTab = "files" | "versions" | "deliveries" | "canvas" | "todos";
+type DetailTab = "files" | "versions" | "deliveries" | "todos" | "timeline" | "canvas";
+
+type UndoEntry =
+  | { kind: "rename"; currentPath: string; oldName: string; label: string }
+  | { kind: "move"; movedPaths: string[]; originalDir: string; label: string };
 
 export function ProjectDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
   const {
     projects,
@@ -73,7 +89,11 @@ export function ProjectDetailPage() {
     addLocation,
     removeLocation,
     setPrimaryLocation,
+    saveTemplate,
   } = useProjectStore();
+
+  const todos = useTodoStore((s) => s.todos);
+  const kbDocs = useKnowledgeStore((s) => s.docs);
 
   const {
     showHidden,
@@ -99,14 +119,36 @@ export function ProjectDetailPage() {
     ? projects.find((p) => p.id === project.parentId)
     : undefined;
 
-  const [tab, setTab] = useState<DetailTab>("files");
+  const initialTabParam = searchParams.get("tab") as DetailTab | null;
+  const validTabs: DetailTab[] = ["files", "versions", "deliveries", "todos", "timeline", "canvas"];
+  const [tab, setTab] = useState<DetailTab>(
+    initialTabParam && validTabs.includes(initialTabParam) ? initialTabParam : "files"
+  );
   const [editOpen, setEditOpen] = useState(false);
   const [subCreateOpen, setSubCreateOpen] = useState(false);
+
+  useEffect(() => {
+    const t = searchParams.get("tab") as DetailTab | null;
+    if (t && validTabs.includes(t)) setTab(t);
+  }, [searchParams]);
 
   // File workbench state
   const [activeRoot, setActiveRoot] = useState<string>("");
   const [currentDir, setCurrentDir] = useState<string>("");
   const [entries, setEntries] = useState<FsEntry[]>([]);
+  const [fileViewMode, setFileViewMode] = useState<"list" | "grid">("list");
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const [fileCtxMenu, setFileCtxMenu] = useState<{
+    x: number;
+    y: number;
+    entry: FsEntry;
+  } | null>(null);
+  const [saveTplOpen, setSaveTplOpen] = useState(false);
+  const [saveTplName, setSaveTplName] = useState("");
+  const [saveTplDesc, setSaveTplDesc] = useState("");
+  const [saveTplPaths, setSaveTplPaths] = useState<string[]>([]);
+  const [timelineStats, setTimelineStats] = useState<FolderStats | null>(null);
+  const [timelineFilter, setTimelineFilter] = useState<"all" | "file" | "delivery" | "doc" | "todo">("all");
   const [dirLoading, setDirLoading] = useState(false);
   const [dirError, setDirError] = useState<string | null>(null);
   const [treeDirs, setTreeDirs] = useState<Record<string, FsEntry[]>>({});
@@ -220,6 +262,52 @@ export function ProjectDetailPage() {
   useEffect(() => {
     loadVersionsAndDeliveries();
   }, [loadVersionsAndDeliveries]);
+
+  // Load recent file edits when entering Timeline tab
+  useEffect(() => {
+    if (tab !== "timeline" || !activeRoot) return;
+    let cancelled = false;
+    ipc
+      .fsFolderStats(activeRoot)
+      .then((res) => !cancelled && setTimelineStats(res))
+      .catch(() => !cancelled && setTimelineStats(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, activeRoot, fsTick]);
+
+  const handleUndo = useCallback(async () => {
+    const last = undoStack[undoStack.length - 1];
+    if (!last) return;
+    try {
+      if (last.kind === "rename") {
+        await ipc.fsRename(last.currentPath, last.oldName);
+        toast.success(`已撤销重命名：恢复为「${last.oldName}」`);
+      } else {
+        await ipc.fsMove(last.movedPaths, last.originalDir);
+        toast.success(`已撤销移动：移回「${basename(last.originalDir)}」`);
+      }
+      setUndoStack((s) => s.slice(0, -1));
+      bumpFsTick();
+    } catch (e) {
+      toast.error(`撤销失败: ${String(e)}`);
+    }
+  }, [undoStack, bumpFsTick]);
+
+  // Ctrl/Cmd+Z undo shortcut inside File Workbench
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (tab !== "files" || undoStack.length === 0) return;
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        handleUndo();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tab, undoStack.length, handleUndo]);
 
   // Native OS file drag-and-drop into currentDir
   useEffect(() => {
@@ -362,8 +450,18 @@ export function ProjectDetailPage() {
         await ipc.fsCreateFile(currentDir, promptVal.trim(), "");
         toast.success("已新建文件");
       } else if (promptModal.kind === "rename" && promptModal.targetPath) {
-        await ipc.fsRename(promptModal.targetPath, promptVal.trim());
-        toast.success("已重命名");
+        const oldName = basename(promptModal.targetPath);
+        const renamed = await ipc.fsRename(promptModal.targetPath, promptVal.trim());
+        setUndoStack((s) => [
+          ...s.slice(-19),
+          {
+            kind: "rename",
+            currentPath: renamed.path,
+            oldName,
+            label: `重命名「${oldName}」→「${renamed.name}」`,
+          },
+        ]);
+        toast.success("已重命名（Ctrl+Z 可撤销）");
       }
       setPromptModal(null);
       bumpFsTick();
@@ -392,8 +490,18 @@ export function ProjectDetailPage() {
         await ipc.fsCopy([entry.path], dest);
         toast.success("已复制到目标目录");
       } else {
-        await ipc.fsMove([entry.path], dest);
-        toast.success("已移动到目标目录");
+        const originalDir = entry.path.replace(/[\\/][^\\/]+$/, "");
+        const moved = await ipc.fsMove([entry.path], dest);
+        setUndoStack((s) => [
+          ...s.slice(-19),
+          {
+            kind: "move",
+            movedPaths: moved,
+            originalDir,
+            label: `移动「${entry.name}」`,
+          },
+        ]);
+        toast.success("已移动到目标目录（Ctrl+Z 可撤销）");
       }
       bumpFsTick();
     } catch (err) {
@@ -422,6 +530,117 @@ export function ProjectDetailPage() {
     } catch (err) {
       toast.error(String(err));
     }
+  };
+
+  const openSaveTemplateDialog = async () => {
+    if (!currentDir) return;
+    try {
+      const paths = await collectRelativeFolderTree(currentDir);
+      if (paths.length === 0) {
+        toast.info("当前目录下没有子文件夹可保存为模板");
+        return;
+      }
+      setSaveTplName(`${basename(currentDir)}-模板`);
+      setSaveTplDesc(`提取自 ${basename(currentDir)} 的目录结构`);
+      setSaveTplPaths(paths);
+      setSaveTplOpen(true);
+    } catch (e) {
+      toast.error(`读取目录树失败: ${String(e)}`);
+    }
+  };
+
+  const submitSaveTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!saveTplName.trim() || saveTplPaths.length === 0) return;
+    try {
+      await saveTemplate({
+        name: saveTplName.trim(),
+        description: saveTplDesc.trim(),
+        treeJson: JSON.stringify(saveTplPaths),
+      });
+      setSaveTplOpen(false);
+      toast.success(`已保存文件夹模板「${saveTplName.trim()}」（${saveTplPaths.length} 个目录）`);
+    } catch (err) {
+      toast.error(String(err));
+    }
+  };
+
+  const buildFileMenuItems = (entry: FsEntry): ContextMenuItem[] => {
+    const checked = selectedForDelivery.includes(entry.path);
+    const items: ContextMenuItem[] = [
+      {
+        label: entry.isDir ? "进入文件夹" : "在右侧预览",
+        icon: <Eye className="size-3.5" />,
+        onClick: () =>
+          entry.isDir ? setCurrentDir(entry.path) : setPreviewTarget(entry, project.id),
+      },
+      {
+        label: "用系统默认程序打开",
+        icon: <ExternalLink className="size-3.5" />,
+        onClick: () => ipc.fsOpen(entry.path).catch((e) => toast.error(String(e))),
+      },
+      {
+        label: "在文件管理器中定位",
+        icon: <FolderSearch className="size-3.5" />,
+        onClick: () => ipc.fsReveal(entry.path).catch((e) => toast.error(String(e))),
+      },
+      {
+        label: "重命名",
+        icon: <Edit3 className="size-3.5" />,
+        dividerBefore: true,
+        onClick: () => openPrompt("rename", "重命名", entry.name, entry.path),
+      },
+      {
+        label: "创建副本",
+        icon: <Copy className="size-3.5" />,
+        onClick: () => handleDuplicate(entry),
+      },
+      {
+        label: "移动到…",
+        icon: <FolderInput className="size-3.5" />,
+        onClick: () => handleCopyOrMove(entry, "move"),
+      },
+    ];
+    if (!entry.isDir) {
+      items.push({
+        label: "加入版本组",
+        icon: <GitBranch className="size-3.5" />,
+        onClick: () => {
+          if (versionGroups.length === 0) {
+            setNewGroupModal(true);
+            toast.info("请先创建一个版本组");
+            return;
+          }
+          setVerTargetGroupId(versionGroups[0].id);
+          setVerLabel(`v${versionGroups[0].members.length + 1}.0`);
+          setAddVersionModal({ filePath: entry.path });
+        },
+      });
+    }
+    items.push(
+      {
+        label: checked ? "取消交付打包勾选" : "勾选加入交付打包",
+        icon: <PackageCheck className="size-3.5" />,
+        onClick: () => toggleDeliveryPick(entry.path),
+      },
+      {
+        label: "复制完整路径",
+        icon: <Copy className="size-3.5" />,
+        dividerBefore: true,
+        onClick: () => {
+          navigator.clipboard.writeText(entry.path);
+          toast.success("已复制路径");
+        },
+      },
+      {
+        label: "移入系统回收站",
+        icon: <Trash2 className="size-3.5" />,
+        danger: true,
+        dividerBefore: true,
+        onClick: () => handleTrashEntry(entry),
+      }
+    );
+    return items;
   };
 
   const handleCreateVersionGroup = async (e: React.FormEvent) => {
@@ -725,6 +944,7 @@ export function ProjectDetailPage() {
               icon: PackageCheck,
             },
             { id: "todos" as const, label: "待办", icon: CheckSquare },
+            { id: "timeline" as const, label: "动态时间线", icon: Clock },
             { id: "canvas" as const, label: "项目画布", icon: Layers },
           ].map((item) => {
             const Icon = item.icon;
@@ -934,6 +1154,15 @@ export function ProjectDetailPage() {
                         <FilePlus className="size-3.5" />
                         新建文件
                       </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={openSaveTemplateDialog}
+                        title="将当前目录结构存为可复用模板"
+                      >
+                        <Save className="size-3.5" />
+                        存为模板
+                      </Button>
                       {templates.length > 0 && (
                         <Button
                           size="sm"
@@ -944,9 +1173,46 @@ export function ProjectDetailPage() {
                           }}
                         >
                           <FolderTree className="size-3.5" />
-                          套用目录模板
+                          套用模板
                         </Button>
                       )}
+                      {undoStack.length > 0 && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={handleUndo}
+                          title={`撤销：${undoStack[undoStack.length - 1].label} (Ctrl+Z)`}
+                        >
+                          <Undo2 className="size-3.5" />
+                          撤销
+                        </Button>
+                      )}
+                      <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setFileViewMode("list")}
+                          title="列表视图"
+                          className={`rounded p-1 cursor-pointer ${
+                            fileViewMode === "list"
+                              ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                              : "text-[var(--text-muted)]"
+                          }`}
+                        >
+                          <List className="size-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setFileViewMode("grid")}
+                          title="缩略图网格视图"
+                          className={`rounded p-1 cursor-pointer ${
+                            fileViewMode === "grid"
+                              ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                              : "text-[var(--text-muted)]"
+                          }`}
+                        >
+                          <LayoutGrid className="size-3.5" />
+                        </button>
+                      </div>
                       <Button
                         size="sm"
                         variant="ghost"
@@ -996,6 +1262,71 @@ export function ProjectDetailPage() {
                       <Folder className="size-9 opacity-40" />
                       <p>当前文件夹为空，可将文件直接从系统拖放到此处</p>
                     </div>
+                  ) : fileViewMode === "grid" ? (
+                    <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                      {visibleEntries.map((entry) => {
+                        const openInfo = openDocs[normalizePath(entry.path)];
+                        const verInfo = versionMap.get(normalizePath(entry.path));
+                        const checkedForDel = selectedForDelivery.includes(entry.path);
+                        return (
+                          <div
+                            key={entry.path}
+                            onClick={() => setPreviewTarget(entry, project.id)}
+                            onDoubleClick={() =>
+                              entry.isDir
+                                ? setCurrentDir(entry.path)
+                                : ipc.fsOpen(entry.path).catch((e) => toast.error(String(e)))
+                            }
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setFileCtxMenu({ x: e.clientX, y: e.clientY, entry });
+                            }}
+                            className={`group relative flex flex-col overflow-hidden rounded-xl border bg-[var(--bg-canvas)] transition-all hover:border-[var(--border-strong)] cursor-pointer ${
+                              checkedForDel ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/40" : "border-[var(--border-subtle)]"
+                            }`}
+                          >
+                            <div className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--bg-surface)]">
+                              <FileThumb
+                                path={entry.path}
+                                ext={entry.ext}
+                                isDir={entry.isDir}
+                                className="h-full w-full"
+                                iconClassName="size-10"
+                              />
+                              <input
+                                type="checkbox"
+                                checked={checkedForDel}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={() => toggleDeliveryPick(entry.path)}
+                                title="勾选加入交付打包"
+                                className="absolute top-2 left-2 size-3.5 accent-[var(--accent)] cursor-pointer"
+                              />
+                              {openInfo && (
+                                <span className="absolute top-2 right-2 inline-flex items-center gap-0.5 rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                                  <Lock className="size-2.5" />
+                                  打开中
+                                </span>
+                              )}
+                            </div>
+                            <div className="p-2.5">
+                              <div className="truncate text-xs font-medium" title={entry.name}>
+                                {entry.name}
+                              </div>
+                              <div className="mt-1 flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                                <span>{entry.isDir ? "文件夹" : formatBytes(entry.size)}</span>
+                                <span>{formatRelativeTime(entry.modified)}</span>
+                              </div>
+                              {verInfo && (
+                                <div className="mt-1 truncate rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                                  {verInfo.groupName} · {verInfo.label}
+                                  {verInfo.isFinal ? " (定稿)" : ""}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
                     visibleEntries.map((entry) => {
                       const openInfo = openDocs[normalizePath(entry.path)];
@@ -1010,6 +1341,10 @@ export function ProjectDetailPage() {
                               ? setCurrentDir(entry.path)
                               : ipc.fsOpen(entry.path).catch((e) => toast.error(String(e)))
                           }
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setFileCtxMenu({ x: e.clientX, y: e.clientY, entry });
+                          }}
                           className="group flex h-9 items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 hover:bg-[var(--bg-hover)] cursor-pointer"
                         >
                           <input
@@ -1399,7 +1734,16 @@ export function ProjectDetailPage() {
       {/* Tab 4: Project Canvas */}
       {tab === "canvas" && (
         <div className="min-h-0 flex-1 overflow-hidden">
-          <ProjectCanvas projectId={project.id} />
+          <ProjectCanvas
+            projectId={project.id}
+            locations={projectLocs}
+            initialRoot={activeRoot}
+            onBindLocation={handleBindLocation}
+            onOpenFolderInWorkbench={(dir) => {
+              setCurrentDir(dir);
+              setTab("files");
+            }}
+          />
         </div>
       )}
 
@@ -1409,6 +1753,138 @@ export function ProjectDetailPage() {
           <TodoBoard projectId={project.id} compact />
         </div>
       )}
+
+      {/* Tab 6: Activity Timeline */}
+      {tab === "timeline" && (() => {
+        const events: {
+          id: string;
+          kind: "file" | "delivery" | "doc" | "todo";
+          title: string;
+          detail: string;
+          ts: number;
+          onClick: () => void;
+        }[] = [];
+
+        if (timelineStats?.recentFiles) {
+          for (const f of timelineStats.recentFiles) {
+            events.push({
+              id: `file:${f.path}`,
+              kind: "file",
+              title: f.name,
+              detail: `${formatBytes(f.size)} · 文件改动`,
+              ts: f.modified ?? 0,
+              onClick: () => setPreviewTarget(f, project.id),
+            });
+          }
+        }
+        for (const d of deliveries) {
+          events.push({
+            id: `del:${d.id}`,
+            kind: "delivery",
+            title: `交付打包：${d.title}`,
+            detail: `${d.files.length} 个文件 · ${d.outputPath}`,
+            ts: new Date(d.sentAt).getTime() || 0,
+            onClick: () => setTab("deliveries"),
+          });
+        }
+        for (const doc of kbDocs.filter((x) => x.projectId === project.id)) {
+          events.push({
+            id: `doc:${doc.id}`,
+            kind: "doc",
+            title: `${doc.icon || "📄"} ${doc.title}`,
+            detail: doc.plainText.slice(0, 60) || "知识库文档",
+            ts: new Date(doc.updatedAt).getTime() || 0,
+            onClick: () => navigate(`/knowledge?doc=${doc.id}`),
+          });
+        }
+        for (const t of todos.filter((x) => x.projectId === project.id)) {
+          events.push({
+            id: `todo:${t.id}`,
+            kind: "todo",
+            title: `${t.done === 1 ? "已完成" : "待办"}：${t.title}`,
+            detail: t.dueDate ? `截止 ${t.dueDate.slice(0, 10)}` : t.note || "项目待办",
+            ts: new Date(t.updatedAt).getTime() || 0,
+            onClick: () => setTab("todos"),
+          });
+        }
+
+        const shown = events
+          .filter((e) => timelineFilter === "all" || e.kind === timelineFilter)
+          .sort((a, b) => b.ts - a.ts);
+
+        const kindMeta = {
+          file: { label: "文件改动", cls: "bg-blue-500/12 text-blue-600 dark:text-blue-400" },
+          delivery: { label: "交付", cls: "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400" },
+          doc: { label: "文档", cls: "bg-purple-500/12 text-purple-600 dark:text-purple-400" },
+          todo: { label: "待办", cls: "bg-amber-500/12 text-amber-700 dark:text-amber-400" },
+        };
+
+        return (
+          <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-5 py-2.5">
+              {(
+                [
+                  { id: "all", label: "全部动态" },
+                  { id: "file", label: "文件改动" },
+                  { id: "delivery", label: "交付" },
+                  { id: "doc", label: "文档" },
+                  { id: "todo", label: "待办" },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setTimelineFilter(f.id)}
+                  className={`rounded-md px-2.5 py-1 text-xs cursor-pointer ${
+                    timelineFilter === f.id
+                      ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+              <span className="ml-auto text-xs tabular-nums text-[var(--text-muted)]">
+                共 {shown.length} 条记录
+              </span>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5">
+              {shown.length === 0 ? (
+                <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 text-[var(--text-muted)]">
+                  <Clock className="size-9 opacity-35" />
+                  <p className="text-xs">暂无相关动态记录</p>
+                </div>
+              ) : (
+                <div className="mx-auto flex max-w-3xl flex-col gap-2">
+                  {shown.map((ev) => (
+                    <button
+                      key={ev.id}
+                      type="button"
+                      onClick={ev.onClick}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2.5 text-left hover:border-[var(--border-strong)] cursor-pointer"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium ${kindMeta[ev.kind].cls}`}>
+                            {kindMeta[ev.kind].label}
+                          </span>
+                          <span className="truncate text-[13px] font-medium">{ev.title}</span>
+                        </div>
+                        <div className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
+                          {ev.detail}
+                        </div>
+                      </div>
+                      <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-muted)]">
+                        {ev.ts > 0 ? formatRelativeTime(new Date(ev.ts).toISOString()) : ""}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Dialogs */}
       <ProjectFormDialog
@@ -1647,6 +2123,59 @@ export function ProjectDetailPage() {
           </div>
         </form>
       </Dialog>
+
+      <Dialog
+        open={saveTplOpen}
+        onClose={() => setSaveTplOpen(false)}
+        title="保存当前目录结构为模板"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setSaveTplOpen(false)}>
+              取消
+            </Button>
+            <Button variant="primary" onClick={submitSaveTemplate}>
+              保存模板
+            </Button>
+          </>
+        }
+      >
+        <form onSubmit={submitSaveTemplate} className="flex flex-col gap-3">
+          <div>
+            <label className="mb-1 block text-xs font-medium">模板名称 *</label>
+            <Input
+              value={saveTplName}
+              onChange={(e) => setSaveTplName(e.target.value)}
+              placeholder="例如：小红书内容标准目录"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium">备注说明</label>
+            <Input
+              value={saveTplDesc}
+              onChange={(e) => setSaveTplDesc(e.target.value)}
+              placeholder="可选"
+            />
+          </div>
+          <div>
+            <div className="mb-1 text-xs font-medium text-[var(--text-secondary)]">
+              即将包含的子目录 ({saveTplPaths.length})
+            </div>
+            <div className="max-h-44 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+              {saveTplPaths.map((p) => (
+                <div key={p}>{p}</div>
+              ))}
+            </div>
+          </div>
+        </form>
+      </Dialog>
+
+      <ContextMenu
+        open={!!fileCtxMenu}
+        x={fileCtxMenu?.x ?? 0}
+        y={fileCtxMenu?.y ?? 0}
+        items={fileCtxMenu ? buildFileMenuItems(fileCtxMenu.entry) : []}
+        onClose={() => setFileCtxMenu(null)}
+      />
     </div>
   );
 }

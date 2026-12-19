@@ -38,6 +38,7 @@ import {
   type KnowledgeDocRecord,
   type KnowledgeLinkInput,
 } from "@/lib/ipc";
+import { encodeUtf8Base64, tiptapDocToMarkdown, type TipTapJson } from "@/lib/fsHelpers";
 import { cn } from "@/lib/utils";
 import { useKnowledgeStore } from "@/stores/useKnowledgeStore";
 import { useLibraryStore } from "@/stores/useLibraryStore";
@@ -50,13 +51,11 @@ import { AttachmentNode } from "./extensions/AttachmentNode";
 import { LibraryRefNode } from "./extensions/LibraryRefNode";
 import { SlashCommandMenu } from "./SlashCommandMenu";
 
-type TipTapJson = {
-  type?: string;
-  text?: string;
-  attrs?: Record<string, unknown>;
-  marks?: { type: string }[];
-  content?: TipTapJson[];
-};
+const DOC_ICONS = [
+  "📄", "📝", "📘", "📗", "📕", "📋", "📌", "💡",
+  "⚙️", "🧩", "🗂️", "📊", "📈", "🏗️", "🎨", "🧪",
+  "🔍", "✅", "🚀", "📎", "🏷️", "🧠", "📅", "⭐",
+];
 
 function extractLinksFromDoc(json: TipTapJson): KnowledgeLinkInput[] {
   const out: KnowledgeLinkInput[] = [];
@@ -76,95 +75,6 @@ function extractLinksFromDoc(json: TipTapJson): KnowledgeLinkInput[] {
   };
   walk(json);
   return out;
-}
-
-function inlineToMd(nodes?: TipTapJson[]): string {
-  if (!nodes) return "";
-  return nodes
-    .map((n) => {
-      if (n.type === "hardBreak") return "  \n";
-      if (n.type !== "text") return "";
-      let t = n.text ?? "";
-      for (const m of n.marks ?? []) {
-        if (m.type === "code") t = `\`${t}\``;
-        else if (m.type === "bold") t = `**${t}**`;
-        else if (m.type === "italic") t = `*${t}*`;
-        else if (m.type === "strike") t = `~~${t}~~`;
-      }
-      return t;
-    })
-    .join("");
-}
-
-function blocksToMd(nodes?: TipTapJson[], indent = ""): string {
-  if (!nodes) return "";
-  return nodes
-    .map((n) => {
-      switch (n.type) {
-        case "heading":
-          return `${"#".repeat(Number(n.attrs?.level ?? 1))} ${inlineToMd(n.content)}\n`;
-        case "paragraph":
-          return `${indent}${inlineToMd(n.content)}\n`;
-        case "bulletList":
-          return (n.content ?? [])
-            .map((li) => `${indent}- ${blocksToMd(li.content, `${indent}  `).trimStart()}`)
-            .join("");
-        case "orderedList":
-          return (n.content ?? [])
-            .map((li, i) => `${indent}${i + 1}. ${blocksToMd(li.content, `${indent}  `).trimStart()}`)
-            .join("");
-        case "taskList":
-          return (n.content ?? [])
-            .map((ti) => {
-              const mark = ti.attrs?.checked ? "[x]" : "[ ]";
-              return `${indent}- ${mark} ${blocksToMd(ti.content, `${indent}  `).trimStart()}`;
-            })
-            .join("");
-        case "blockquote":
-          return blocksToMd(n.content)
-            .trimEnd()
-            .split("\n")
-            .map((line) => `> ${line}`)
-            .join("\n") + "\n";
-        case "callout":
-          return `> **[${String(n.attrs?.tone ?? "info").toUpperCase()}]**\n` +
-            blocksToMd(n.content)
-              .trimEnd()
-              .split("\n")
-              .map((line) => `> ${line}`)
-              .join("\n") + "\n";
-        case "codeBlock":
-          return `\`\`\`\n${(n.content ?? []).map((c) => c.text ?? "").join("")}\n\`\`\`\n`;
-        case "horizontalRule":
-          return "---\n";
-        case "image":
-          return `![${String(n.attrs?.alt ?? "image")}](${String(n.attrs?.src ?? "")})\n`;
-        case "attachmentBlock":
-          return `[附件：${String(n.attrs?.name ?? "file")}](${String(n.attrs?.path ?? "")})\n`;
-        case "libraryRefBlock":
-          return `[资料库引用：${String(n.attrs?.libraryId ?? "")}]\n`;
-        case "table": {
-          const rows = n.content ?? [];
-          return (
-            rows
-              .map((row, ri) => {
-                const cells = (row.content ?? []).map((cell) =>
-                  blocksToMd(cell.content).replace(/\n+/g, " ").trim()
-                );
-                const line = `| ${cells.join(" | ")} |`;
-                if (ri === 0) {
-                  return `${line}\n| ${cells.map(() => "---").join(" | ")} |`;
-                }
-                return line;
-              })
-              .join("\n") + "\n"
-          );
-        }
-        default:
-          return n.content ? blocksToMd(n.content, indent) : "";
-      }
-    })
-    .join("\n");
 }
 
 function safeParseContent(raw: string): TipTapJson {
@@ -208,6 +118,7 @@ export function KnowledgeEditor({
   }>({ open: false, query: "", from: 0, to: 0, pos: { top: 0, left: 0 } });
 
   const [libPickerOpen, setLibPickerOpen] = useState(false);
+  const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [libQuery, setLibQuery] = useState("");
   const [pendingSlashRange, setPendingSlashRange] = useState<{ from: number; to: number } | null>(null);
 
@@ -469,19 +380,14 @@ export function KnowledgeEditor({
 
   const handleExportMd = async () => {
     if (!editor) return;
-    const md = `# ${title || "未命名文档"}\n\n${blocksToMd((editor.getJSON() as TipTapJson).content)}`;
+    const md = tiptapDocToMarkdown(title, editor.getJSON() as TipTapJson);
     const safeName = (title || "document").replace(/[\\/:*?"<>|]/g, "_");
     const dest = await ipc.pickSaveFile("导出 Markdown", `${safeName}.md`, [
       { name: "Markdown", extensions: ["md"] },
     ]);
     if (!dest) return;
     try {
-      const bytes = new TextEncoder().encode(md);
-      let binary = "";
-      for (let i = 0; i < bytes.length; i += 32768) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
-      }
-      await ipc.fsWriteBytes(dest, btoa(binary));
+      await ipc.fsWriteBytes(dest, encodeUtf8Base64(md));
       toast.success("已导出 Markdown");
     } catch (e) {
       toast.error(`导出失败：${e}`);
@@ -642,16 +548,56 @@ export function KnowledgeEditor({
       <div data-print-root="true" className="flex-1 overflow-y-auto px-8 py-6">
         <div className="mx-auto max-w-3xl">
           <div className="mb-3 flex items-center gap-2">
-            <input
-              value={icon}
-              onChange={(e) => {
-                const v = e.target.value;
-                setIcon(v);
-                scheduleSave(editor, { title, icon: v, projectId });
-              }}
-              className="w-9 rounded-md bg-transparent text-center text-2xl hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-muted)] focus:outline-none"
-              title="文档图标"
-            />
+            <div className="relative" data-no-print="true">
+              <button
+                type="button"
+                onClick={() => setIconPickerOpen((v) => !v)}
+                className="flex size-10 items-center justify-center rounded-lg text-2xl hover:bg-[var(--bg-hover)] cursor-pointer"
+                title="点击选择文档图标"
+              >
+                {icon || "📄"}
+              </button>
+              {iconPickerOpen && (
+                <div
+                  className="absolute top-11 left-0 z-40 w-64 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 shadow-xl"
+                >
+                  <div className="grid grid-cols-6 gap-1">
+                    {DOC_ICONS.map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => {
+                          setIcon(em);
+                          setIconPickerOpen(false);
+                          scheduleSave(editor, { title, icon: em, projectId });
+                        }}
+                        className={cn(
+                          "flex size-8 items-center justify-center rounded-lg text-lg hover:bg-[var(--bg-hover)] cursor-pointer",
+                          icon === em && "bg-[var(--accent-soft)]"
+                        )}
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="mt-2 flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2">
+                    <Input
+                      value={icon}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setIcon(v);
+                        scheduleSave(editor, { title, icon: v, projectId });
+                      }}
+                      placeholder="或输入自定义表情"
+                      className="h-7 flex-1 text-xs"
+                    />
+                    <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setIconPickerOpen(false)}>
+                      完成
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
             <input
               value={title}
               onChange={(e) => {

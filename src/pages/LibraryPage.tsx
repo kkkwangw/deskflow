@@ -6,17 +6,21 @@ import {
   Edit3,
   ExternalLink,
   Eye,
+  FolderInput,
   FolderSearch,
   Library,
+  Loader2,
   Plus,
   Search,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { ipc, type BacklinkDoc, type LibraryItemRecord } from "@/lib/ipc";
-import { formatRelativeTime } from "@/lib/format";
+import { ipc, type BacklinkDoc, type FsEntry, type LibraryItemRecord } from "@/lib/ipc";
+import { collectFilesRecursive } from "@/lib/fsHelpers";
+import { formatBytes, formatRelativeTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useLibraryStore } from "@/stores/useLibraryStore";
+import { useFileStore } from "@/stores/useFileStore";
 import { useUiStore } from "@/stores/useUiStore";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
@@ -45,6 +49,7 @@ export function LibraryPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { items, createItem, updateItem, softDeleteItem } = useLibraryStore();
+  const isHiddenByRule = useFileStore((s) => s.isHiddenByRule);
   const setPreviewTarget = useUiStore((s) => s.setPreviewTarget);
 
   const [category, setCategory] = useState("全部");
@@ -65,6 +70,14 @@ export function LibraryPage() {
   const [formReplacedBy, setFormReplacedBy] = useState("");
   const [formTags, setFormTags] = useState("");
   const [formNote, setFormNote] = useState("");
+
+  // Batch folder import state
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchFiles, setBatchFiles] = useState<FsEntry[]>([]);
+  const [batchDir, setBatchDir] = useState("");
+  const [batchCategory, setBatchCategory] = useState("参考资料");
+  const [batchCopyInto, setBatchCopyInto] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
 
   useEffect(() => {
     const id = searchParams.get("item");
@@ -147,6 +160,52 @@ export function LibraryPage() {
     }
     setFormNote(it.note);
     setModalOpen(true);
+  };
+
+  const openBatchImport = async () => {
+    const dir = await ipc.pickDirectory("选择要批量导入资料库的文件夹");
+    if (!dir) return;
+    setBatchDir(dir);
+    setBatchCategory(category !== "全部" ? category : "参考资料");
+    setBatchCopyInto(false);
+    setBatchBusy(true);
+    try {
+      const files = await collectFilesRecursive(dir, isHiddenByRule, 2, 100);
+      if (files.length === 0) {
+        toast.info("该文件夹下未扫描到可导入的文件");
+        return;
+      }
+      setBatchFiles(files);
+      setBatchOpen(true);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const confirmBatchImport = async () => {
+    if (batchFiles.length === 0) return;
+    setBatchBusy(true);
+    let count = 0;
+    try {
+      for (const f of batchFiles) {
+        const title = f.name.replace(/\.[^.]+$/, "") || f.name;
+        await createItem({
+          title,
+          category: batchCategory.trim() || "参考资料",
+          filePath: f.path,
+          copyIntoLibrary: batchCopyInto,
+          status: "current",
+        });
+        count++;
+      }
+      setBatchOpen(false);
+      setBatchFiles([]);
+      toast.success(`已批量导入 ${count} 份资料`);
+    } catch (e) {
+      toast.error(`批量导入失败: ${String(e)}`);
+    } finally {
+      setBatchBusy(false);
+    }
   };
 
   const handleSave = async () => {
@@ -243,17 +302,23 @@ export function LibraryPage() {
       {/* Center list */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <div className="border-b border-[var(--border-subtle)] px-5 py-3.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h1 className="text-[17px] font-semibold">资料库</h1>
               <p className="text-xs text-[var(--text-muted)]">
-                集中管理跨项目规范、模板与参考资料，追踪替代关系与知识库反向引用。
+                集中管理跨项目规范、模板与参考资料，支持批量导入目录与状态快捷流转。
               </p>
             </div>
-            <Button variant="primary" size="sm" onClick={openCreate}>
-              <Plus className="size-3.5" />
-              添加资料
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button variant="outline" size="sm" onClick={openBatchImport} disabled={batchBusy}>
+                <FolderInput className="size-3.5" />
+                批量导入目录
+              </Button>
+              <Button variant="primary" size="sm" onClick={openCreate}>
+                <Plus className="size-3.5" />
+                添加资料
+              </Button>
+            </div>
           </div>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1">
@@ -384,17 +449,66 @@ export function LibraryPage() {
                 {selected.code}
               </span>
             )}
-            <span
-              className={cn(
-                "rounded px-1.5 py-0.5 text-[11px] font-medium",
-                (STATUS_META[selected.status] ?? STATUS_META.current).cls
-              )}
-            >
-              {(STATUS_META[selected.status] ?? STATUS_META.current).label}
-            </span>
             <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
               {selected.category}
             </span>
+          </div>
+
+          {/* One-click status switcher */}
+          <div className="mt-3">
+            <div className="mb-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+              快捷状态切换
+            </div>
+            <div className="flex items-center gap-1">
+              {(["current", "replaced", "archived"] as const).map((st) => {
+                const active = selected.status === st;
+                return (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={async () => {
+                      if (active) return;
+                      await updateItem({
+                        id: selected.id,
+                        status: st,
+                        replacedBy: st === "replaced" ? selected.replacedBy : null,
+                      });
+                      toast.success(`已切换为「${STATUS_META[st].label}」`);
+                    }}
+                    className={cn(
+                      "flex-1 rounded-md border py-1 text-[11px] font-medium cursor-pointer transition-colors",
+                      active
+                        ? "border-transparent " + STATUS_META[st].cls
+                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    )}
+                  >
+                    {STATUS_META[st].label}
+                  </button>
+                );
+              })}
+            </div>
+            {selected.status === "replaced" && (
+              <select
+                value={selected.replacedBy ?? ""}
+                onChange={async (e) => {
+                  await updateItem({
+                    id: selected.id,
+                    replacedBy: e.target.value || null,
+                  });
+                  toast.success("已更新替代版本");
+                }}
+                className="mt-2 h-7 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] outline-none"
+              >
+                <option value="">选择替代此资料的新版本…</option>
+                {items
+                  .filter((i) => i.id !== selected.id)
+                  .map((i) => (
+                    <option key={i.id} value={i.id}>
+                      {i.title}
+                    </option>
+                  ))}
+              </select>
+            )}
           </div>
 
           {replacedTarget && (
@@ -403,7 +517,7 @@ export function LibraryPage() {
               onClick={() => setSelectedId(replacedTarget.id)}
               className="mt-3 flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-left text-xs text-amber-700 dark:text-amber-300 cursor-pointer hover:bg-amber-500/15"
             >
-              <span className="truncate">替代版本：{replacedTarget.title}</span>
+              <span className="truncate">跳转替代版本：{replacedTarget.title}</span>
               <ArrowRight className="size-3.5 shrink-0" />
             </button>
           )}
@@ -478,6 +592,66 @@ export function LibraryPage() {
           </div>
         </div>
       )}
+
+      {/* Batch import dialog */}
+      <Dialog
+        open={batchOpen}
+        onClose={() => setBatchOpen(false)}
+        title="批量导入目录到资料库"
+        description={batchDir}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setBatchOpen(false)}>
+              取消
+            </Button>
+            <Button variant="primary" onClick={confirmBatchImport} disabled={batchBusy}>
+              {batchBusy ? <Loader2 className="size-3.5 animate-spin" /> : <FolderInput className="size-3.5" />}
+              导入 {batchFiles.length} 个文件
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+              归入分类
+            </label>
+            <input
+              list="df-batch-cats"
+              value={batchCategory}
+              onChange={(e) => setBatchCategory(e.target.value)}
+              className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs outline-none focus:border-[var(--accent)]"
+            />
+            <datalist id="df-batch-cats">
+              {categories.filter((c) => c !== "全部").map((c) => (
+                <option key={c} value={c} />
+              ))}
+            </datalist>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={batchCopyInto}
+              onChange={(e) => setBatchCopyInto(e.target.checked)}
+              className="accent-[var(--accent)]"
+            />
+            复制一份到 Deskflow 资料库目录（避免原文件移动后失效）
+          </label>
+          <div className="max-h-52 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2">
+            {batchFiles.map((f) => (
+              <div key={f.path} className="flex items-center justify-between gap-2 py-1 text-xs">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <FileTypeIcon ext={f.ext} className="size-3.5 shrink-0" />
+                  <span className="truncate">{f.name}</span>
+                </div>
+                <span className="shrink-0 tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                  {formatBytes(f.size)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </Dialog>
 
       {/* Add/Edit modal */}
       <Dialog

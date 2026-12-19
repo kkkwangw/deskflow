@@ -2,6 +2,9 @@ import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   BookUp,
+  Check,
+  CheckSquare,
+  Copy,
   Edit3,
   Eye,
   LayoutGrid,
@@ -11,14 +14,17 @@ import {
   Search,
   StickyNote,
   Trash2,
+  X,
 } from "lucide-react";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { toast } from "sonner";
 import type { QuickNoteRecord } from "@/lib/ipc";
+import { markdownToTipTapDoc } from "@/lib/fsHelpers";
 import { formatRelativeTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useNoteStore } from "@/stores/useNoteStore";
+import { useTodoStore } from "@/stores/useTodoStore";
 import { useProjectStore } from "@/stores/useProjectStore";
 import { useKnowledgeStore } from "@/stores/useKnowledgeStore";
 import { Button } from "@/components/ui/Button";
@@ -34,18 +40,10 @@ function parseTags(tagsJson: string): string[] {
   }
 }
 
-function noteTextToTipTapJson(text: string): string {
-  const lines = text.split(/\r?\n/);
-  const content = lines.map((line) => ({
-    type: "paragraph",
-    content: line.length > 0 ? [{ type: "text", text: line }] : [],
-  }));
-  return JSON.stringify({ type: "doc", content: content.length ? content : [{ type: "paragraph" }] });
-}
-
 export function NotesPage() {
   const navigate = useNavigate();
   const { notes, createNote, updateNote, softDeleteNote } = useNoteStore();
+  const createTodo = useTodoStore((s) => s.createTodo);
   const projects = useProjectStore((s) => s.projects);
   const createDoc = useKnowledgeStore((s) => s.createDoc);
 
@@ -61,7 +59,15 @@ export function NotesPage() {
   const [capProjectId, setCapProjectId] = useState("");
   const [capPinned, setCapPinned] = useState(false);
 
-  // Edit dialog state
+  // Inline card edit state
+  const [inlineId, setInlineId] = useState<string | null>(null);
+  const [inlineTitle, setInlineTitle] = useState("");
+  const [inlineContent, setInlineContent] = useState("");
+
+  // Peek dialog state
+  const [peeking, setPeeking] = useState<QuickNoteRecord | null>(null);
+
+  // Full edit dialog state
   const [editing, setEditing] = useState<QuickNoteRecord | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [editContent, setEditContent] = useState("");
@@ -127,7 +133,29 @@ export function NotesPage() {
     }
   };
 
+  const startInlineEdit = (n: QuickNoteRecord) => {
+    setInlineId(n.id);
+    setInlineTitle(n.title);
+    setInlineContent(n.content);
+  };
+
+  const saveInlineEdit = async () => {
+    if (!inlineId) return;
+    try {
+      await updateNote({
+        id: inlineId,
+        title: inlineTitle.trim(),
+        content: inlineContent,
+      });
+      setInlineId(null);
+      toast.success("已更新速记");
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
   const openEdit = (n: QuickNoteRecord) => {
+    setPeeking(null);
     setEditing(n);
     setEditTitle(n.title);
     setEditContent(n.content);
@@ -159,16 +187,43 @@ export function NotesPage() {
     }
   };
 
+  const convertToTodos = async (n: QuickNoteRecord) => {
+    const uncheckedLines = n.content
+      .split(/\r?\n/)
+      .map((line) => /^\s*[-*]\s+\[\s\]\s+(.+)$/.exec(line)?.[1]?.trim())
+      .filter((x): x is string => !!x);
+
+    try {
+      if (uncheckedLines.length > 0) {
+        for (const item of uncheckedLines) {
+          await createTodo({ title: item, projectId: n.projectId });
+        }
+        toast.success(`已从清单提取 ${uncheckedLines.length} 条待办`);
+      } else {
+        const title = n.title.trim() || n.content.split(/\r?\n/)[0]?.trim() || "来自速记的待办";
+        await createTodo({
+          title,
+          note: n.content,
+          projectId: n.projectId,
+        });
+        toast.success("已转为 1 条待办事项");
+      }
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
   const convertToKnowledge = async (n: QuickNoteRecord) => {
     try {
       const doc = await createDoc({
         projectId: n.projectId,
         title: n.title.trim() || n.content.trim().slice(0, 24) || "未命名文档",
         icon: "📝",
-        contentJson: noteTextToTipTapJson(n.content),
+        contentJson: JSON.stringify(markdownToTipTapDoc(n.content)),
         plainText: n.content,
       });
-      toast.success("已转为知识库文档");
+      setPeeking(null);
+      toast.success("已按 Markdown 结构转为知识库文档");
       navigate(`/knowledge?doc=${doc.id}`);
     } catch (e) {
       toast.error(String(e));
@@ -182,7 +237,7 @@ export function NotesPage() {
           <div>
             <h1 className="text-[17px] font-semibold">速记</h1>
             <p className="text-xs text-[var(--text-muted)]">
-              随手记录灵感与会议要点，支持置顶、标签筛选、Markdown 预览及一键转为知识库文档。
+              单击速览、双击卡片直接编辑；支持清单提取待办与保留格式转知识库文档。
             </p>
           </div>
           <div className="flex items-center rounded-lg border border-[var(--border-subtle)] p-0.5">
@@ -245,7 +300,7 @@ export function NotesPage() {
                   handleCapture();
                 }
               }}
-              placeholder="输入内容（支持 Markdown，Ctrl+Enter 快速保存）…"
+              placeholder="输入内容（支持 Markdown 及 - [ ] 清单，Ctrl+Enter 快速保存）…"
               className="mt-2 w-full resize-none bg-transparent text-[13px] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
@@ -349,11 +404,59 @@ export function NotesPage() {
             >
               {filtered.map((n) => {
                 const tags = parseTags(n.tagsJson);
+                const isInline = inlineId === n.id;
+
+                if (isInline) {
+                  return (
+                    <div
+                      key={n.id}
+                      className="flex flex-col gap-2 rounded-xl border border-[var(--accent)] bg-[var(--bg-canvas)] p-3 shadow-sm"
+                    >
+                      <input
+                        value={inlineTitle}
+                        onChange={(e) => setInlineTitle(e.target.value)}
+                        placeholder="标题（可选）"
+                        className="bg-transparent text-[13.5px] font-semibold outline-none"
+                      />
+                      <textarea
+                        autoFocus
+                        rows={5}
+                        value={inlineContent}
+                        onChange={(e) => setInlineContent(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            saveInlineEdit();
+                          } else if (e.key === "Escape") {
+                            setInlineId(null);
+                          }
+                        }}
+                        className="w-full resize-y rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-xs leading-relaxed outline-none focus:border-[var(--accent)]"
+                      />
+                      <div className="flex items-center justify-end gap-1.5">
+                        <Button size="sm" variant="ghost" onClick={() => setInlineId(null)}>
+                          <X className="size-3.5" />
+                          取消
+                        </Button>
+                        <Button size="sm" variant="primary" onClick={saveInlineEdit}>
+                          <Check className="size-3.5" />
+                          保存
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                }
+
                 return (
                   <div
                     key={n.id}
+                    onClick={() => setPeeking(n)}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      startInlineEdit(n);
+                    }}
                     className={cn(
-                      "group flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 transition-colors hover:border-[var(--border-strong)]",
+                      "group flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 transition-colors hover:border-[var(--border-strong)] cursor-pointer",
                       n.pinned === 1 && "border-[var(--accent)]/40 bg-[var(--accent-soft)]/25"
                     )}
                   >
@@ -364,7 +467,10 @@ export function NotesPage() {
                         </h3>
                         <button
                           type="button"
-                          onClick={() => updateNote({ id: n.id, pinned: n.pinned === 0 })}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            updateNote({ id: n.id, pinned: n.pinned === 0 });
+                          }}
                           className={cn(
                             "shrink-0 rounded p-1 cursor-pointer",
                             n.pinned === 1
@@ -400,11 +506,24 @@ export function NotesPage() {
                         </div>
                       )}
 
-                      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
+                      <div
+                        className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <span className="text-[11px] tabular-nums text-[var(--text-muted)]">
                           {formatRelativeTime(n.updatedAt)}
                         </span>
                         <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-1.5 text-[11px]"
+                            title="提取未完成清单项或整条转为待办"
+                            onClick={() => convertToTodos(n)}
+                          >
+                            <CheckSquare className="size-3" />
+                            转待办
+                          </Button>
                           <Button
                             size="sm"
                             variant="ghost"
@@ -415,7 +534,13 @@ export function NotesPage() {
                             <BookUp className="size-3" />
                             转知识库
                           </Button>
-                          <Button size="icon" variant="ghost" className="size-6" onClick={() => openEdit(n)} title="编辑">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="size-6"
+                            onClick={() => startInlineEdit(n)}
+                            title="直接编辑"
+                          >
                             <Edit3 className="size-3" />
                           </Button>
                           <Button
@@ -440,6 +565,66 @@ export function NotesPage() {
           )}
         </div>
       </div>
+
+      {/* NotePeek rendered preview dialog */}
+      <Dialog
+        open={!!peeking}
+        onClose={() => setPeeking(null)}
+        title={peeking?.title || "速记速览"}
+        maxWidth="max-w-2xl"
+        footer={
+          peeking ? (
+            <>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  navigator.clipboard.writeText(peeking.content);
+                  toast.success("已复制内容");
+                }}
+              >
+                <Copy className="size-3.5" />
+                复制
+              </Button>
+              <Button variant="outline" onClick={() => convertToTodos(peeking)}>
+                <CheckSquare className="size-3.5" />
+                转待办
+              </Button>
+              <Button variant="outline" onClick={() => convertToKnowledge(peeking)}>
+                <BookUp className="size-3.5" />
+                转知识库
+              </Button>
+              <Button variant="primary" onClick={() => openEdit(peeking)}>
+                <Edit3 className="size-3.5" />
+                编辑
+              </Button>
+            </>
+          ) : undefined
+        }
+      >
+        {peeking && (
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <span>更新于 {formatRelativeTime(peeking.updatedAt)}</span>
+              {peeking.projectId && projectMap.has(peeking.projectId) && (
+                <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                  {projectMap.get(peeking.projectId)}
+                </span>
+              )}
+              {parseTags(peeking.tagsJson).map((tag) => (
+                <span key={tag} className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5">
+                  #{tag}
+                </span>
+              ))}
+            </div>
+            <div
+              className="df-prose max-h-[56vh] overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4"
+              dangerouslySetInnerHTML={{
+                __html: DOMPurify.sanitize(marked.parse(peeking.content) as string),
+              }}
+            />
+          </div>
+        )}
+      </Dialog>
 
       {/* Edit dialog */}
       <Dialog

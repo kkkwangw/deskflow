@@ -1,21 +1,28 @@
 import { useMemo, useState } from "react";
 import {
+  ArrowUpDown,
   Bell,
   Calendar,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Circle,
+  Copy,
+  Download,
   Edit3,
+  FileDown,
   List,
   Paperclip,
   Plus,
   Search,
+  Table2,
   Trash2,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ipc, type TodoWithFiles } from "@/lib/ipc";
+import { encodeUtf8Base64 } from "@/lib/fsHelpers";
+import { formatRelativeTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useTodoStore } from "@/stores/useTodoStore";
 import { useProjectStore } from "@/stores/useProjectStore";
@@ -62,6 +69,9 @@ const PRIORITY_META: Record<number, { label: string; cls: string }> = {
   3: { label: "紧急", cls: "bg-red-500/12 text-red-600 dark:text-red-400" },
 };
 
+type SortKey = "title" | "priority" | "dueDate" | "updatedAt";
+type ExportRange = "done7" | "done30" | "doneAll" | "openAll";
+
 export function TodoBoard({ projectId, compact = false }: { projectId?: string; compact?: boolean }) {
   const {
     todos,
@@ -75,11 +85,19 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
   const projects = useProjectStore((s) => s.projects);
   const setPreviewTarget = useUiStore((s) => s.setPreviewTarget);
 
-  const [viewMode, setViewMode] = useState<"list" | "calendar">("list");
+  const [viewMode, setViewMode] = useState<"list" | "table" | "calendar">("list");
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"open" | "all" | "done">("open");
   const [projectFilter, setProjectFilter] = useState<string>(projectId ?? "all");
   const [priorityFilter, setPriorityFilter] = useState<string>("all");
+
+  // Table sort state
+  const [sortKey, setSortKey] = useState<SortKey>("dueDate");
+  const [sortAsc, setSortAsc] = useState(true);
+
+  // Export dialog state
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportRange, setExportRange] = useState<ExportRange>("done7");
 
   // Quick add state
   const [quickTitle, setQuickTitle] = useState("");
@@ -105,6 +123,12 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
 
   const effectiveProjectFilter = projectId ?? projectFilter;
 
+  const projectNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) map.set(p.id, p.name);
+    return map;
+  }, [projects]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return todos.filter((t) => {
@@ -125,6 +149,34 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
       return true;
     });
   }, [todos, effectiveProjectFilter, statusFilter, priorityFilter, query]);
+
+  const sortedForTable = useMemo(() => {
+    const copy = [...filtered];
+    copy.sort((a, b) => {
+      let cmp = 0;
+      if (sortKey === "title") {
+        cmp = a.title.localeCompare(b.title, "zh-Hans-CN");
+      } else if (sortKey === "priority") {
+        cmp = a.priority - b.priority;
+      } else if (sortKey === "dueDate") {
+        const da = a.dueDate ?? "9999-12-31";
+        const db = b.dueDate ?? "9999-12-31";
+        cmp = da.localeCompare(db);
+      } else {
+        cmp = a.updatedAt.localeCompare(b.updatedAt);
+      }
+      return sortAsc ? cmp : -cmp;
+    });
+    return copy;
+  }, [filtered, sortKey, sortAsc]);
+
+  const toggleSort = (k: SortKey) => {
+    if (sortKey === k) setSortAsc((v) => !v);
+    else {
+      setSortKey(k);
+      setSortAsc(k === "dueDate" || k === "title");
+    }
+  };
 
   const groups = useMemo(() => {
     const today = todayStr();
@@ -161,6 +213,72 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
       { key: "done", label: "已完成", items: done, accent: "text-[var(--text-muted)]" },
     ].filter((g) => g.items.length > 0);
   }, [filtered]);
+
+  // Export report Markdown
+  const exportMarkdown = useMemo(() => {
+    const now = Date.now();
+    const scope = todos.filter((t) => {
+      if (projectId && t.projectId !== projectId) return false;
+      if (exportRange === "openAll") return t.done === 0;
+      if (t.done !== 1) return false;
+      if (exportRange === "doneAll") return true;
+      const doneTs = new Date(t.doneAt ?? t.updatedAt).getTime();
+      const days = exportRange === "done7" ? 7 : 30;
+      return !Number.isNaN(doneTs) && now - doneTs <= days * 24 * 3600 * 1000;
+    });
+
+    const headingMap: Record<ExportRange, string> = {
+      done7: "近 7 天已完成清单（周报）",
+      done30: "近 30 天已完成清单（月报）",
+      doneAll: "全部已完成待办",
+      openAll: "当前未完成待办清单",
+    };
+
+    const byProject = new Map<string, TodoWithFiles[]>();
+    for (const t of scope) {
+      const pname = t.projectId ? projectNameMap.get(t.projectId) ?? "其他项目" : "未关联项目";
+      const arr = byProject.get(pname) ?? [];
+      arr.push(t);
+      byProject.set(pname, arr);
+    }
+
+    const lines: string[] = [
+      `# ${headingMap[exportRange]}`,
+      "",
+      `> 生成日期：${todayStr()} · 共 ${scope.length} 项`,
+      "",
+    ];
+
+    if (scope.length === 0) {
+      lines.push("（该时间范围内暂无记录）");
+    } else {
+      for (const [pname, list] of byProject.entries()) {
+        lines.push(`## ${pname} (${list.length})`);
+        for (const t of list) {
+          const check = t.done === 1 ? "x" : " ";
+          const pLabel = PRIORITY_META[t.priority]?.label ?? "普通";
+          const due = t.dueDate ? ` · 截止 ${t.dueDate.slice(0, 10)}` : "";
+          lines.push(`- [${check}] **${t.title}**（${pLabel}${due}）`);
+          if (t.note.trim()) lines.push(`  - 备注：${t.note.trim().replace(/\r?\n/g, " ")}`);
+        }
+        lines.push("");
+      }
+    }
+    return lines.join("\n");
+  }, [todos, projectId, exportRange, projectNameMap]);
+
+  const handleSaveExport = async () => {
+    const dest = await ipc.pickSaveFile("导出待办清单 Markdown", `deskflow-todos-${todayStr()}.md`, [
+      { name: "Markdown", extensions: ["md"] },
+    ]);
+    if (!dest) return;
+    try {
+      await ipc.fsWriteBytes(dest, encodeUtf8Base64(exportMarkdown));
+      toast.success("已导出 Markdown 清单");
+    } catch (e) {
+      toast.error(`导出失败: ${String(e)}`);
+    }
+  };
 
   const handleQuickAdd = async () => {
     const title = quickTitle.trim();
@@ -254,10 +372,9 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
     );
   };
 
-  // Calendar grid days
   const calendarDays = useMemo(() => {
     const first = new Date(calMonth.year, calMonth.month, 1);
-    const startWeekday = first.getDay(); // 0 Sun..6 Sat
+    const startWeekday = first.getDay();
     const daysInMonth = new Date(calMonth.year, calMonth.month + 1, 0).getDate();
     const cells: { dateStr: string; day: number; inMonth: boolean }[] = [];
 
@@ -286,12 +403,6 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
     }
     return cells;
   }, [calMonth]);
-
-  const projectNameMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of projects) map.set(p.id, p.name);
-    return map;
-  }, [projects]);
 
   const renderRow = (t: TodoWithFiles) => {
     const pMeta = PRIORITY_META[t.priority] ?? PRIORITY_META[1];
@@ -510,16 +621,20 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               <Input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="筛选待办…"
-                className="h-7 w-40 pl-7 text-xs"
+                className="h-7 w-36 pl-7 text-xs"
               />
             </div>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setExportOpen(true)}>
+              <FileDown className="size-3.5" />
+              导出周报
+            </Button>
             <div className="flex items-center rounded-lg border border-[var(--border-subtle)] p-0.5">
               <button
                 type="button"
@@ -533,6 +648,19 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
               >
                 <List className="size-3.5" />
                 列表
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("table")}
+                className={cn(
+                  "flex items-center gap-1 rounded-md px-2 py-0.5 text-xs cursor-pointer",
+                  viewMode === "table"
+                    ? "bg-[var(--bg-muted)] font-medium text-[var(--text-primary)]"
+                    : "text-[var(--text-muted)]"
+                )}
+              >
+                <Table2 className="size-3.5" />
+                表格
               </button>
               <button
                 type="button"
@@ -554,8 +682,8 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
 
       {/* Content */}
       <div className={cn("flex-1 overflow-y-auto", compact ? "p-3" : "p-5")}>
-        {viewMode === "list" ? (
-          groups.length === 0 ? (
+        {viewMode === "list" &&
+          (groups.length === 0 ? (
             <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 text-[var(--text-muted)]">
               <CheckCircle2 className="size-9 opacity-35" />
               <p className="text-xs">暂无符合条件的待办事项</p>
@@ -576,8 +704,156 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
                 </section>
               ))}
             </div>
-          )
-        ) : (
+          ))}
+
+        {viewMode === "table" && (
+          <div className="mx-auto max-w-5xl overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+            <table className="w-full border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-muted)]/60 text-left text-[var(--text-secondary)]">
+                  <th className="w-10 px-3 py-2 text-center">完成</th>
+                  <th className="px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort("title")}
+                      className="inline-flex items-center gap-1 font-medium cursor-pointer hover:text-[var(--text-primary)]"
+                    >
+                      标题 <ArrowUpDown className="size-3" />
+                    </button>
+                  </th>
+                  {!projectId && <th className="w-32 px-3 py-2 font-medium">项目</th>}
+                  <th className="w-24 px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort("priority")}
+                      className="inline-flex items-center gap-1 font-medium cursor-pointer hover:text-[var(--text-primary)]"
+                    >
+                      优先级 <ArrowUpDown className="size-3" />
+                    </button>
+                  </th>
+                  <th className="w-36 px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort("dueDate")}
+                      className="inline-flex items-center gap-1 font-medium cursor-pointer hover:text-[var(--text-primary)]"
+                    >
+                      截止日 <ArrowUpDown className="size-3" />
+                    </button>
+                  </th>
+                  <th className="w-16 px-3 py-2 text-center font-medium">附件</th>
+                  <th className="w-24 px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort("updatedAt")}
+                      className="inline-flex items-center gap-1 font-medium cursor-pointer hover:text-[var(--text-primary)]"
+                    >
+                      更新 <ArrowUpDown className="size-3" />
+                    </button>
+                  </th>
+                  <th className="w-20 px-3 py-2 text-right font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sortedForTable.length === 0 ? (
+                  <tr>
+                    <td colSpan={projectId ? 7 : 8} className="py-12 text-center text-[var(--text-muted)]">
+                      暂无符合条件的待办事项
+                    </td>
+                  </tr>
+                ) : (
+                  sortedForTable.map((t) => (
+                    <tr
+                      key={t.id}
+                      className={cn(
+                        "border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-hover)]",
+                        t.done === 1 && "opacity-60"
+                      )}
+                    >
+                      <td className="px-3 py-2 text-center">
+                        <button
+                          type="button"
+                          onClick={() => toggleTodo(t.id, t.done === 0)}
+                          className="cursor-pointer"
+                        >
+                          {t.done === 1 ? (
+                            <CheckCircle2 className="mx-auto size-4 text-[var(--success)]" />
+                          ) : (
+                            <Circle className="mx-auto size-4 text-[var(--text-muted)]" />
+                          )}
+                        </button>
+                      </td>
+                      <td className="px-3 py-2">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(t)}
+                          className={cn(
+                            "text-left font-medium hover:text-[var(--accent)] cursor-pointer",
+                            t.done === 1 && "line-through text-[var(--text-muted)]"
+                          )}
+                        >
+                          {t.title}
+                        </button>
+                      </td>
+                      {!projectId && (
+                        <td className="px-3 py-2 text-[var(--text-secondary)]">
+                          <span className="line-clamp-1">
+                            {t.projectId ? projectNameMap.get(t.projectId) ?? "-" : "-"}
+                          </span>
+                        </td>
+                      )}
+                      <td className="px-3 py-2">
+                        <select
+                          value={t.priority}
+                          onChange={(e) => updateTodo({ id: t.id, priority: Number(e.target.value) })}
+                          className="h-6 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 text-[11px] outline-none"
+                        >
+                          <option value={0}>低</option>
+                          <option value={1}>普通</option>
+                          <option value={2}>重要</option>
+                          <option value={3}>紧急</option>
+                        </select>
+                      </td>
+                      <td className="px-3 py-2">
+                        <input
+                          type="date"
+                          value={t.dueDate?.slice(0, 10) ?? ""}
+                          onChange={(e) => updateTodo({ id: t.id, dueDate: e.target.value || null })}
+                          className="h-6 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 text-[11px] outline-none tabular-nums"
+                        />
+                      </td>
+                      <td className="px-3 py-2 text-center tabular-nums text-[var(--text-muted)]">
+                        {t.files.length > 0 ? t.files.length : "-"}
+                      </td>
+                      <td className="px-3 py-2 tabular-nums text-[var(--text-muted)]">
+                        {formatRelativeTime(t.updatedAt)}
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <div className="inline-flex items-center gap-0.5">
+                          <Button size="icon" variant="ghost" className="size-6" onClick={() => openEdit(t)}>
+                            <Edit3 className="size-3" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="size-6"
+                            onClick={() => {
+                              softDeleteTodo(t.id);
+                              toast.success("已移入回收站");
+                            }}
+                          >
+                            <Trash2 className="size-3 text-[var(--text-muted)] hover:text-red-500" />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {viewMode === "calendar" && (
           <div className="mx-auto flex max-w-5xl flex-col gap-3">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold tabular-nums">
@@ -685,6 +961,65 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
           </div>
         )}
       </div>
+
+      {/* Export Report Dialog */}
+      <Dialog
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        title="导出待办周报 / 清单"
+        maxWidth="max-w-2xl"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setExportOpen(false)}>
+              关闭
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => {
+                navigator.clipboard.writeText(exportMarkdown);
+                toast.success("已复制 Markdown 到剪贴板");
+              }}
+            >
+              <Copy className="size-3.5" />
+              复制 Markdown
+            </Button>
+            <Button variant="primary" onClick={handleSaveExport}>
+              <Download className="size-3.5" />
+              保存为 .md
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                { id: "done7", label: "近 7 天已完成" },
+                { id: "done30", label: "近 30 天已完成" },
+                { id: "doneAll", label: "全部已完成" },
+                { id: "openAll", label: "全部未完成" },
+              ] as const
+            ).map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => setExportRange(r.id)}
+                className={cn(
+                  "rounded-lg px-2.5 py-1 text-xs cursor-pointer",
+                  exportRange === r.id
+                    ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                    : "bg-[var(--bg-muted)] text-[var(--text-secondary)]"
+                )}
+              >
+                {r.label}
+              </button>
+            ))}
+          </div>
+          <pre className="max-h-[48vh] overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">
+            {exportMarkdown}
+          </pre>
+        </div>
+      </Dialog>
 
       {/* Edit dialog */}
       <Dialog
@@ -843,7 +1178,7 @@ export function TodosPage() {
       <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
         <h1 className="text-[17px] font-semibold">待办事项</h1>
         <p className="text-xs text-[var(--text-muted)]">
-          当前共 {openCount} 项未完成，支持截止日分组、月历视图、本地文件关联与定时提醒。
+          当前共 {openCount} 项未完成，支持清单 / 表格 / 月历三视图、文件关联、周报导出与本地提醒。
         </p>
       </div>
       <div className="min-h-0 flex-1">

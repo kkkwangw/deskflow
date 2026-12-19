@@ -3,8 +3,11 @@ import { useNavigate } from "react-router-dom";
 import {
   ChevronDown,
   ChevronRight,
+  Edit3,
   Folder,
   FolderKanban,
+  FolderSearch,
+  Layers,
   LayoutGrid,
   List,
   Pin,
@@ -14,10 +17,11 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { type ProjectRecord } from "@/lib/ipc";
+import { ipc, type ProjectRecord } from "@/lib/ipc";
 import { formatRelativeTime, safeJsonParse } from "@/lib/format";
 import { useProjectStore } from "@/stores/useProjectStore";
 import { Button } from "@/components/ui/Button";
+import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
 import { Input, Select } from "@/components/ui/Input";
 import { ProjectFormDialog, TypeAndStageManagerDialog } from "@/components/ProjectFormDialog";
 
@@ -43,7 +47,13 @@ export function ProjectsPage() {
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createParentId, setCreateParentId] = useState<string | null>(null);
+  const [editingProject, setEditingProject] = useState<ProjectRecord | null>(null);
   const [typeMgrOpen, setTypeMgrOpen] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    project: ProjectRecord;
+  } | null>(null);
 
   const allTags = useMemo(() => {
     const set = new Set<string>();
@@ -119,6 +129,82 @@ export function ProjectsPage() {
     toast.success(`已将「${p.name}」移入回收站`);
   };
 
+  const openProjectContextMenu = (e: React.MouseEvent, p: ProjectRecord) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({ x: e.clientX, y: e.clientY, project: p });
+  };
+
+  const buildProjectMenuItems = (p: ProjectRecord): ContextMenuItem[] => {
+    const firstLoc = locations.find((l) => l.projectId === p.id && l.isPrimary === 1) ??
+      locations.find((l) => l.projectId === p.id);
+    return [
+      {
+        label: "打开项目",
+        icon: <FolderKanban className="size-3.5" />,
+        onClick: () => navigate(`/projects/${p.id}`),
+      },
+      {
+        label: "在项目画布中打开",
+        icon: <Layers className="size-3.5" />,
+        onClick: () => navigate(`/projects/${p.id}?tab=canvas`),
+      },
+      {
+        label: "打开本地文件夹",
+        icon: <FolderSearch className="size-3.5" />,
+        disabled: !firstLoc,
+        onClick: () => {
+          if (firstLoc) ipc.fsReveal(firstLoc.path).catch((err) => toast.error(String(err)));
+        },
+      },
+      {
+        label: "编辑项目信息",
+        icon: <Edit3 className="size-3.5" />,
+        dividerBefore: true,
+        onClick: () => setEditingProject(p),
+      },
+      {
+        label: "新建子项目",
+        icon: <Plus className="size-3.5" />,
+        onClick: () => {
+          setCreateParentId(p.id);
+          setCreateOpen(true);
+        },
+      },
+      {
+        label: p.pinned === 1 ? "取消置顶" : "置顶项目",
+        icon: <Pin className="size-3.5" />,
+        onClick: () => updateProject({ id: p.id, pinned: p.pinned !== 1 }),
+      },
+      {
+        label: "标记为进行中",
+        dividerBefore: true,
+        disabled: p.status === "active",
+        onClick: () => updateProject({ id: p.id, status: "active" }),
+      },
+      {
+        label: "标记为已完成",
+        disabled: p.status === "done",
+        onClick: () => updateProject({ id: p.id, status: "done" }),
+      },
+      {
+        label: "归档项目",
+        disabled: p.status === "archived",
+        onClick: () => updateProject({ id: p.id, status: "archived" }),
+      },
+      {
+        label: "移入回收站",
+        icon: <Trash2 className="size-3.5" />,
+        danger: true,
+        dividerBefore: true,
+        onClick: async () => {
+          await softDeleteProject(p.id);
+          toast.success(`已将「${p.name}」移入回收站`);
+        },
+      },
+    ];
+  };
+
   const renderProjectRow = (p: ProjectRecord, depth = 0) => {
     const pt = types.find((t) => t.id === p.typeId);
     const st = stages.find((s) => s.id === p.stageId);
@@ -132,6 +218,7 @@ export function ProjectsPage() {
       <div key={p.id}>
         <div
           onClick={() => navigate(`/projects/${p.id}`)}
+          onContextMenu={(e) => openProjectContextMenu(e, p)}
           style={{ paddingLeft: 12 + depth * 22 }}
           className="group flex min-h-11 items-center gap-3 border-b border-[var(--border-subtle)] pr-3 py-2 hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
         >
@@ -399,6 +486,7 @@ export function ProjectsPage() {
                 <div
                   key={p.id}
                   onClick={() => navigate(`/projects/${p.id}`)}
+                  onContextMenu={(e) => openProjectContextMenu(e, p)}
                   className="flex flex-col justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 hover:border-[var(--border-strong)] cursor-pointer transition-colors"
                 >
                   <div>
@@ -459,7 +547,21 @@ export function ProjectsPage() {
         onCreated={(p) => navigate(`/projects/${p.id}`)}
       />
 
+      <ProjectFormDialog
+        open={!!editingProject}
+        onClose={() => setEditingProject(null)}
+        editing={editingProject}
+      />
+
       <TypeAndStageManagerDialog open={typeMgrOpen} onClose={() => setTypeMgrOpen(false)} />
+
+      <ContextMenu
+        open={!!ctxMenu}
+        x={ctxMenu?.x ?? 0}
+        y={ctxMenu?.y ?? 0}
+        items={ctxMenu ? buildProjectMenuItems(ctxMenu.project) : []}
+        onClose={() => setCtxMenu(null)}
+      />
     </div>
   );
 }

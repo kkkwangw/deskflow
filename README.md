@@ -14,8 +14,7 @@
     <a href="#核心亮点">核心亮点</a> ·
     <a href="#功能一览">功能一览</a> ·
     <a href="#离线预览">离线预览</a> ·
-    <a href="#下载安装">下载安装</a> ·
-    <a href="#开发构建">开发构建</a>
+    <a href="#下载安装">下载安装</a>
   </p>
 </div>
 
@@ -128,25 +127,6 @@ deskflow/
 ├── src/                           # React 前端（components / features / pages / stores）
 └── src-tauri/                     # Rust 后端（db / commands / fs_ops / watcher / platform）
 ```
-
-</details>
-
-<details id="开发构建">
-<summary><strong>💻 本地开发与双端自动构建</strong></summary>
-
-<br />
-
-**环境要求**：Node.js `20+`（CI 使用 `22`）、Rust `stable`（Win 需 MSVC，Mac 需 Xcode CLT）
-
-```bash
-npm install                               # 安装依赖
-npm run tauri dev                         # 开发调试
-npm run typecheck && npm run build        # 类型检查与前端构建
-cargo test --manifest-path src-tauri/Cargo.toml
-npm run tauri build -- --bundles nsis     # 构建 Windows NSIS 安装包
-```
-
-**GitHub Actions**：支持网页手动 `Run workflow` 或推送 `v*` 标签自动生成 Draft Release（`windows-latest` + `macos-latest / aarch64-apple-darwin`）。
 
 </details>
 

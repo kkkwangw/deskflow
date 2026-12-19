@@ -1,35 +1,50 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ExternalLink,
   FolderSearch,
-  GitBranch,
   Loader2,
   Maximize2,
   Minimize2,
-  PackageCheck,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import {
-  ipc,
-  type DeliveryWithFiles,
-  type FolderStats,
-  type VersionGroupWithMembers,
-} from "@/lib/ipc";
+import { ipc, type FolderStats } from "@/lib/ipc";
 import { classifyExt, getFileTypeMeta } from "@/lib/fileTypes";
-import { formatBytes, formatDateTime, formatRelativeTime, normalizePath } from "@/lib/format";
+import { formatBytes, formatDateTime, formatRelativeTime } from "@/lib/format";
 import { useUiStore } from "@/stores/useUiStore";
 import { useFileStore } from "@/stores/useFileStore";
 import { Button } from "./ui/Button";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { FileTypeIcon } from "./FileTypeIcon";
-import { ImagePreviewer } from "@/features/previewers/ImagePreviewer";
-import { PdfPreviewer } from "@/features/previewers/PdfPreviewer";
-import { TextMarkdownPreviewer } from "@/features/previewers/TextMarkdownPreviewer";
-import { DocxPreviewer } from "@/features/previewers/DocxPreviewer";
-import { SpreadsheetPreviewer } from "@/features/previewers/SpreadsheetPreviewer";
-import { PptxPreviewer } from "@/features/previewers/PptxPreviewer";
-import { ArchivePreviewer } from "@/features/previewers/ArchivePreviewer";
-import { MediaPreviewer } from "@/features/previewers/MediaPreviewer";
+const ImagePreviewer = lazy(() =>
+  import("@/features/previewers/ImagePreviewer").then((m) => ({ default: m.ImagePreviewer }))
+);
+const PdfPreviewer = lazy(() =>
+  import("@/features/previewers/PdfPreviewer").then((m) => ({ default: m.PdfPreviewer }))
+);
+const TextMarkdownPreviewer = lazy(() =>
+  import("@/features/previewers/TextMarkdownPreviewer").then((m) => ({
+    default: m.TextMarkdownPreviewer,
+  }))
+);
+const DocxPreviewer = lazy(() =>
+  import("@/features/previewers/DocxPreviewer").then((m) => ({ default: m.DocxPreviewer }))
+);
+const SpreadsheetPreviewer = lazy(() =>
+  import("@/features/previewers/SpreadsheetPreviewer").then((m) => ({
+    default: m.SpreadsheetPreviewer,
+  }))
+);
+const PptxPreviewer = lazy(() =>
+  import("@/features/previewers/PptxPreviewer").then((m) => ({ default: m.PptxPreviewer }))
+);
+const ArchivePreviewer = lazy(() =>
+  import("@/features/previewers/ArchivePreviewer").then((m) => ({ default: m.ArchivePreviewer }))
+);
+const MediaPreviewer = lazy(() =>
+  import("@/features/previewers/MediaPreviewer").then((m) => ({ default: m.MediaPreviewer }))
+);
 
 export function QuickPreviewDrawer() {
   const {
@@ -43,17 +58,26 @@ export function QuickPreviewDrawer() {
   const fsTick = useFileStore((s) => s.fsTick);
 
   const [folderStats, setFolderStats] = useState<FolderStats | null>(null);
-  const [versions, setVersions] = useState<VersionGroupWithMembers[]>([]);
-  const [deliveries, setDeliveries] = useState<DeliveryWithFiles[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const asideRef = useRef<HTMLElement>(null);
+  const prevPathRef = useRef<string>("");
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const startedInsideRef = useRef(false);
+  const downPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => () => resizeCleanupRef.current?.(), []);
 
   useEffect(() => {
-    if (!previewTarget) return;
+    if (!previewTarget) {
+      prevPathRef.current = "";
+      return;
+    }
     setError(null);
-    setFolderStats(null);
-    setVersions([]);
-    setDeliveries([]);
+    if (prevPathRef.current !== previewTarget.path) {
+      prevPathRef.current = previewTarget.path;
+      setFolderStats(null);
+    }
 
     if (!previewTarget.isDir) {
       setLoading(false);
@@ -62,30 +86,9 @@ export function QuickPreviewDrawer() {
 
     let cancelled = false;
     setLoading(true);
-    Promise.all([
-      ipc.fsFolderStats(previewTarget.path),
-      previewTarget.projectId
-        ? ipc.versionGroupsList(previewTarget.projectId).catch(() => [])
-        : Promise.resolve([]),
-      previewTarget.projectId
-        ? ipc.deliveriesList(previewTarget.projectId).catch(() => [])
-        : Promise.resolve([]),
-    ])
-      .then(([stats, vgroups, dels]) => {
-        if (cancelled) return;
-        setFolderStats(stats);
-        const dirNorm = normalizePath(previewTarget.path);
-        setVersions(
-          vgroups.filter((vg) =>
-            vg.members.some((m) => normalizePath(m.filePath).startsWith(dirNorm))
-          )
-        );
-        setDeliveries(
-          dels.filter((d) =>
-            d.files.some((f) => normalizePath(f.sourcePath).startsWith(dirNorm))
-          )
-        );
-      })
+    ipc
+      .fsFolderStats(previewTarget.path)
+      .then((stats) => !cancelled && setFolderStats(stats))
       .catch((e) => !cancelled && setError(String(e)))
       .finally(() => !cancelled && setLoading(false));
 
@@ -94,25 +97,92 @@ export function QuickPreviewDrawer() {
     };
   }, [previewTarget, fsTick]);
 
+  useEffect(() => {
+    if (!previewTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (previewFullscreen) {
+        setPreviewFullscreen(false);
+        return;
+      }
+      if (document.querySelector('[role="menu"], [role="dialog"], [aria-modal="true"]')) {
+        return;
+      }
+      setPreviewTarget(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewTarget, previewFullscreen, setPreviewFullscreen, setPreviewTarget]);
+
+  // Dismiss non-fullscreen preview drawer when clicking anywhere outside (ignoring drags, menus, modals & toasts)
+  useEffect(() => {
+    if (!previewTarget || previewFullscreen) return;
+    const isExemptTarget = (target: EventTarget | null) => {
+      if (target instanceof Node && asideRef.current?.contains(target)) return true;
+      if (
+        target instanceof Element &&
+        target.closest('[role="menu"], [role="dialog"], [aria-modal="true"], [data-sonner-toaster]')
+      ) {
+        return true;
+      }
+      return false;
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      startedInsideRef.current = isExemptTarget(e.target);
+      downPosRef.current = { x: e.clientX, y: e.clientY };
+    };
+    const onClick = (e: MouseEvent) => {
+      if (startedInsideRef.current) {
+        startedInsideRef.current = false;
+        return;
+      }
+      if (downPosRef.current && Math.hypot(e.clientX - downPosRef.current.x, e.clientY - downPosRef.current.y) > 6) {
+        return;
+      }
+      if (isExemptTarget(e.target)) return;
+      const beforeTarget = useUiStore.getState().previewTarget;
+      queueMicrotask(() => {
+        if (useUiStore.getState().previewTarget === beforeTarget) {
+          setPreviewTarget(null);
+        }
+      });
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("click", onClick, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("click", onClick, true);
+    };
+  }, [previewTarget, previewFullscreen, setPreviewTarget]);
+
   if (!previewTarget) return null;
 
   const ext = previewTarget.ext.toLowerCase().replace(/^\./, "");
   const cat = previewTarget.isDir ? "dir" : classifyExt(ext);
   const typeMeta = getFileTypeMeta(ext);
 
-  const startResize = (e: React.MouseEvent) => {
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
+    const handle = e.currentTarget;
+    handle.setPointerCapture?.(e.pointerId);
     const startX = e.clientX;
     const startWidth = previewWidth;
-    const onMove = (ev: MouseEvent) => {
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
+      resizeCleanupRef.current = null;
+    };
+    const onMove = (ev: PointerEvent) => {
       setPreviewWidth(startWidth + (startX - ev.clientX));
     };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
   };
 
   const openExternal = () =>
@@ -121,7 +191,7 @@ export function QuickPreviewDrawer() {
     ipc.fsReveal(previewTarget.path).catch((e) => toast.error(String(e)));
 
   const renderFallback = (hint?: string) => (
-    <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)] px-5 py-10 text-center">
+    <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)]/50 px-5 py-10 text-center">
       <FileTypeIcon ext={previewTarget.ext} className="size-10" />
       <div>
         <div className="text-sm font-medium text-[var(--text-primary)]">{previewTarget.name}</div>
@@ -155,7 +225,7 @@ export function QuickPreviewDrawer() {
       }
       if (error) {
         return (
-          <div className="rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-400">
+          <div className="rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-700 dark:text-red-400">
             {error}
           </div>
         );
@@ -163,22 +233,22 @@ export function QuickPreviewDrawer() {
       if (!folderStats) return null;
       return (
         <div className="flex flex-col gap-5">
-          <div className="grid grid-cols-3 gap-2">
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+          <div className="grid grid-cols-2 gap-2 @[340px]:grid-cols-3">
+            <div className="lg-card p-3">
               <div className="text-[11px] text-[var(--text-muted)]">文件数</div>
-              <div className="mt-0.5 text-base font-semibold tabular-nums">
+              <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
                 {folderStats.fileCount}
               </div>
             </div>
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+            <div className="lg-card p-3">
               <div className="text-[11px] text-[var(--text-muted)]">子文件夹</div>
-              <div className="mt-0.5 text-base font-semibold tabular-nums">
+              <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
                 {folderStats.dirCount}
               </div>
             </div>
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+            <div className="lg-card col-span-2 p-3 @[340px]:col-span-1">
               <div className="text-[11px] text-[var(--text-muted)]">总体积</div>
-              <div className="mt-0.5 text-base font-semibold tabular-nums">
+              <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
                 {formatBytes(folderStats.totalBytes)}
               </div>
             </div>
@@ -203,7 +273,7 @@ export function QuickPreviewDrawer() {
                     type="button"
                     onClick={() => setPreviewTarget(f, previewTarget.projectId)}
                     onDoubleClick={() => ipc.fsOpen(f.path).catch(() => {})}
-                    className="flex h-8 items-center gap-2 rounded-md px-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+                    className="flex h-8 items-center gap-2 rounded-lg px-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
                   >
                     <FileTypeIcon ext={f.ext} />
                     <span className="min-w-0 flex-1 truncate text-[12.5px]">{f.name}</span>
@@ -215,54 +285,6 @@ export function QuickPreviewDrawer() {
               </div>
             )}
           </div>
-
-          {versions.length > 0 && (
-            <div>
-              <div className="mb-2 flex items-center gap-1.5 border-b border-[var(--border-subtle)] pb-1.5 text-xs font-medium text-[var(--text-secondary)]">
-                <GitBranch className="size-3.5" />
-                <span>关联版本组 ({versions.length})</span>
-              </div>
-              <div className="flex flex-col gap-1.5">
-                {versions.map((vg) => {
-                  const finalM = vg.members.find((m) => m.isFinal === 1);
-                  return (
-                    <div
-                      key={vg.id}
-                      className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs"
-                    >
-                      <span className="font-medium">{vg.name}</span>
-                      <span className="text-[var(--text-muted)]">
-                        {vg.members.length} 个版本 ·{" "}
-                        {finalM ? `已定稿(${finalM.versionLabel})` : "未定稿"}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {deliveries.length > 0 && (
-            <div>
-              <div className="mb-2 flex items-center gap-1.5 border-b border-[var(--border-subtle)] pb-1.5 text-xs font-medium text-[var(--text-secondary)]">
-                <PackageCheck className="size-3.5" />
-                <span>相关交付记录 ({deliveries.length})</span>
-              </div>
-              <div className="flex flex-col gap-1.5">
-                {deliveries.map((d) => (
-                  <div
-                    key={d.id}
-                    className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs"
-                  >
-                    <span className="truncate font-medium">{d.title}</span>
-                    <span className="shrink-0 text-[var(--text-muted)] tabular-nums">
-                      {formatRelativeTime(d.sentAt)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       );
     }
@@ -278,9 +300,9 @@ export function QuickPreviewDrawer() {
     }
     if (cat === "word") {
       if (ext === "docx" || ext === "dotx" || ext === "docm") {
-        return <DocxPreviewer path={previewTarget.path} />;
+        return <DocxPreviewer key={previewTarget.path} path={previewTarget.path} />;
       }
-      return renderFallback("旧版二进制文档（.doc/.wps/.rtf）暂不支持纯离线解析，请使用系统默认应用打开或另存为 .docx。");
+      return renderFallback("旧版二进制文档（.doc/.wps/.rtf）暂不支持离线解析，请使用系统默认应用打开。");
     }
     if (cat === "excel") {
       if (["xlsx", "xls", "xlsm", "xlsb", "csv"].includes(ext)) {
@@ -292,7 +314,7 @@ export function QuickPreviewDrawer() {
       if (ext === "pptx") {
         return <PptxPreviewer path={previewTarget.path} />;
       }
-      return renderFallback("旧版演示文稿（.ppt/.dps）暂不支持纯离线解析，请使用系统默认应用打开或另存为 .pptx。");
+      return renderFallback("旧版演示文稿（.ppt/.dps）暂不支持离线解析，请使用系统默认应用打开。");
     }
     if (cat === "archive") {
       const nameLower = previewTarget.name.toLowerCase();
@@ -311,21 +333,32 @@ export function QuickPreviewDrawer() {
     return renderFallback();
   };
 
-  return (
+  const panel = (
     <aside
+      ref={asideRef}
+      aria-label={`预览：${previewTarget.name}`}
       data-no-print="true"
+      data-preview-drawer="true"
       className={
         previewFullscreen
-          ? "fixed inset-0 top-10 z-40 flex flex-col bg-[var(--bg-surface)]"
-          : "relative flex shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+          ? "fixed inset-2 z-50 flex flex-col rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-surface-strong)] shadow-2xl backdrop-blur-2xl"
+          : "relative flex max-w-[45vw] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--glass-surface-strong)] backdrop-blur-xl"
       }
       style={previewFullscreen ? undefined : { width: previewWidth }}
     >
       {!previewFullscreen && (
         <div
-          onMouseDown={startResize}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整预览面板宽度"
+          tabIndex={0}
+          onPointerDown={startResize}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") setPreviewWidth(previewWidth + 24);
+            if (e.key === "ArrowRight") setPreviewWidth(previewWidth - 24);
+          }}
           title="拖拽调整预览面板宽度"
-          className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-[var(--accent)]/25"
+          className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-[var(--accent)]/25 focus:bg-[var(--accent)]/35 focus:outline-none"
         />
       )}
 
@@ -345,16 +378,29 @@ export function QuickPreviewDrawer() {
           </div>
         </div>
         <div className="flex items-center gap-1">
-          <Button size="icon" variant="ghost" title="用系统默认程序打开" onClick={openExternal}>
+          <Button
+            size="icon"
+            variant="ghost"
+            title="用系统默认程序打开"
+            aria-label="用系统默认程序打开"
+            onClick={openExternal}
+          >
             <ExternalLink className="size-3.5" />
           </Button>
-          <Button size="icon" variant="ghost" title="在文件管理器中定位" onClick={revealExternal}>
+          <Button
+            size="icon"
+            variant="ghost"
+            title="在文件管理器中定位"
+            aria-label="在文件管理器中定位"
+            onClick={revealExternal}
+          >
             <FolderSearch className="size-3.5" />
           </Button>
           <Button
             size="icon"
             variant="ghost"
             title={previewFullscreen ? "退出全屏" : "全屏预览"}
+            aria-label={previewFullscreen ? "退出全屏" : "全屏预览"}
             onClick={() => setPreviewFullscreen(!previewFullscreen)}
           >
             {previewFullscreen ? (
@@ -367,6 +413,7 @@ export function QuickPreviewDrawer() {
             size="icon"
             variant="ghost"
             title="关闭预览"
+            aria-label="关闭预览"
             onClick={() => setPreviewTarget(null)}
           >
             <X className="size-4" />
@@ -375,7 +422,31 @@ export function QuickPreviewDrawer() {
       </div>
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto p-3">{renderBody()}</div>
+      <div className="@container flex-1 overflow-y-auto p-3.5">
+        <ErrorBoundary
+          resetKey={previewTarget.path}
+          title="预览组件加载失败"
+          extraAction={
+            <Button size="sm" variant="outline" onClick={openExternal}>
+              <ExternalLink className="size-3.5" />
+              用默认程序打开
+            </Button>
+          }
+        >
+          <Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+                <Loader2 className="size-4 animate-spin" />
+                <span>加载预览组件…</span>
+              </div>
+            }
+          >
+            {renderBody()}
+          </Suspense>
+        </ErrorBoundary>
+      </div>
     </aside>
   );
+
+  return previewFullscreen ? createPortal(panel, document.body) : panel;
 }

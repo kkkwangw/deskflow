@@ -176,29 +176,112 @@ impl DbState {
             return Err(AppError::NotFound("指定的备份文件不存在".into()));
         }
 
-        // Create a safety backup right before replacing (using a distinct pre-restore prefix)
-        let pre_restore_dest = {
+        // Check self-restore before touching backups or closing the active pool
+        let (pre_restore_dest, current_db_path) = {
             let guard = self.inner.read().await;
-            guard
-                .data_dir
-                .join("backups")
-                .join(format!("deskflow-pre-restore-{}.db", Utc::now().format("%Y%m%d-%H%M%S-%3f")))
+            if normalize_path_cmp(&src) == normalize_path_cmp(&guard.db_path) {
+                return Err(AppError::InvalidInput("不能从当前正在使用的数据库文件恢复".into()));
+            }
+            (
+                guard
+                    .data_dir
+                    .join("backups")
+                    .join(format!("deskflow-pre-restore-{}.db", Utc::now().format("%Y%m%d-%H%M%S-%3f"))),
+                guard.db_path.clone(),
+            )
         };
-        let _ = self
-            .backup_database(Some(pre_restore_dest.to_string_lossy().to_string()))
+
+        // Stage and validate the backup before replacing the live DB
+        let staged_path = current_db_path.with_extension("db.restore-tmp");
+        let _ = fs::remove_file(&staged_path);
+        remove_sqlite_sidecars(&staged_path).await?;
+        fs::copy(&src, &staged_path)?;
+        let staged_pool = match open_and_migrate(&staged_path).await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_file(&staged_path);
+                let _ = remove_sqlite_sidecars(&staged_path).await;
+                return Err(e);
+            }
+        };
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&staged_pool)
             .await;
+        staged_pool.close().await;
+        let _ = remove_sqlite_sidecars(&staged_path).await;
+
+        // Guarantee a safety backup before swapping the live DB
+        self.backup_database(Some(pre_restore_dest.to_string_lossy().to_string()))
+            .await?;
 
         let mut guard = self.inner.write().await;
+        if normalize_path_cmp(&guard.db_path) != normalize_path_cmp(&current_db_path) {
+            let _ = fs::remove_file(&staged_path);
+            return Err(AppError::Other("恢复过程中数据目录已变更，请重试".into()));
+        }
         if normalize_path_cmp(&src) == normalize_path_cmp(&guard.db_path) {
+            let _ = fs::remove_file(&staged_path);
             return Err(AppError::InvalidInput("不能从当前正在使用的数据库文件恢复".into()));
         }
 
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&guard.pool)
+            .await;
         guard.pool.close().await;
-        remove_sqlite_sidecars(&guard.db_path);
-        fs::copy(&src, &guard.db_path)?;
 
-        guard.pool = open_and_migrate(&guard.db_path).await?;
-        Ok(())
+        let restore_rollback = |db_path: &Path| {
+            let _ = fs::copy(&pre_restore_dest, db_path);
+        };
+
+        if let Err(err) = remove_sqlite_sidecars(&guard.db_path).await {
+            let _ = fs::remove_file(&staged_path);
+            if !guard.db_path.exists() {
+                restore_rollback(&guard.db_path);
+            }
+            if let Ok(reopened) = open_and_migrate(&guard.db_path).await {
+                guard.pool = reopened;
+            } else {
+                let _ = remove_sqlite_sidecars(&guard.db_path).await;
+                restore_rollback(&guard.db_path);
+                if let Ok(reopened) = open_and_migrate(&guard.db_path).await {
+                    guard.pool = reopened;
+                }
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = swap_file_safely(&staged_path, &guard.db_path).await {
+            let _ = fs::remove_file(&staged_path);
+            if !guard.db_path.exists() {
+                restore_rollback(&guard.db_path);
+            }
+            if let Ok(reopened) = open_and_migrate(&guard.db_path).await {
+                guard.pool = reopened;
+            } else {
+                let _ = remove_sqlite_sidecars(&guard.db_path).await;
+                restore_rollback(&guard.db_path);
+                if let Ok(reopened) = open_and_migrate(&guard.db_path).await {
+                    guard.pool = reopened;
+                }
+            }
+            return Err(err);
+        }
+
+        match open_and_migrate(&guard.db_path).await {
+            Ok(new_pool) => {
+                guard.pool = new_pool;
+                Ok(())
+            }
+            Err(err) => {
+                // Roll back from the safety backup we just took
+                let _ = remove_sqlite_sidecars(&guard.db_path).await;
+                restore_rollback(&guard.db_path);
+                if let Ok(reopened) = open_and_migrate(&guard.db_path).await {
+                    guard.pool = reopened;
+                }
+                Err(err)
+            }
+        }
     }
 
     pub async fn switch_data_dir(&self, new_dir: String, copy_existing: bool) -> AppResult<DataLocationInfo> {
@@ -206,34 +289,48 @@ impl DbState {
         if new_dir.trim().is_empty() {
             return Err(AppError::InvalidInput("数据目录路径不能为空".into()));
         }
-        fs::create_dir_all(&target_dir)?;
-        fs::create_dir_all(target_dir.join("backups"))?;
 
         {
             let mut guard = self.inner.write().await;
             if normalize_path_cmp(&target_dir) == normalize_path_cmp(&guard.data_dir) {
                 return Err(AppError::InvalidInput("目标目录与当前数据目录相同".into()));
             }
+            fs::create_dir_all(&target_dir)?;
+            fs::create_dir_all(target_dir.join("backups"))?;
 
             let new_db_path = target_dir.join(DB_FILENAME);
-            if copy_existing {
-                if new_db_path.exists() {
-                    fs::remove_file(&new_db_path)?;
-                }
-                let dest_str = new_db_path.to_string_lossy().to_string();
+            let new_pool = if copy_existing {
+                let staged = target_dir.join("deskflow.db.switch-tmp");
+                let _ = fs::remove_file(&staged);
+                let _ = remove_sqlite_sidecars(&staged).await;
+                let dest_str = staged.to_string_lossy().to_string();
                 sqlx::query("VACUUM INTO ?")
                     .bind(&dest_str)
                     .execute(&guard.pool)
                     .await?;
+                let _ = remove_sqlite_sidecars(&new_db_path).await?;
+                if let Err(err) = swap_file_safely(&staged, &new_db_path).await {
+                    let _ = fs::remove_file(&staged);
+                    return Err(err);
+                }
+                open_and_migrate(&new_db_path).await?
+            } else {
+                open_and_migrate(&new_db_path).await?
+            };
+
+            // Save bootstrap before retiring the old pool so errors keep DB usable
+            if let Err(e) = self.save_bootstrap(Some(&target_dir)) {
+                new_pool.close().await;
+                return Err(e);
             }
 
-            guard.pool.close().await;
-            let new_pool = open_and_migrate(&new_db_path).await?;
-
-            self.save_bootstrap(Some(&target_dir))?;
+            let old_pool = std::mem::replace(&mut guard.pool, new_pool);
             guard.data_dir = target_dir;
             guard.db_path = new_db_path;
-            guard.pool = new_pool;
+            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&old_pool)
+                .await;
+            old_pool.close().await;
         }
 
         self.get_data_location().await
@@ -272,16 +369,94 @@ async fn open_and_migrate(db_path: &Path) -> AppResult<SqlitePool> {
         .connect_with(options)
         .await?;
 
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    let migrator = sqlx::migrate!("./migrations");
+    if let Err(err) = migrator.run(&pool).await {
+        if matches!(err, sqlx::migrate::MigrateError::VersionMismatch(_)) {
+            // Reconcile line-ending checksum differences (e.g. CRLF vs LF across CI/local builds)
+            for m in migrator.migrations.iter() {
+                let _ = sqlx::query(
+                    "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND success = 1",
+                )
+                .bind(m.checksum.as_ref())
+                .bind(m.version)
+                .execute(&pool)
+                .await;
+            }
+            migrator.run(&pool).await?;
+        } else {
+            return Err(err.into());
+        }
+    }
     Ok(pool)
 }
 
-fn remove_sqlite_sidecars(db_path: &Path) {
-    let base = db_path.to_string_lossy();
-    for suffix in ["-wal", "-shm"] {
+async fn remove_sqlite_sidecars(db_path: &Path) -> AppResult<()> {
+    let base = db_path.to_string_lossy().to_string();
+    for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = PathBuf::from(format!("{base}{suffix}"));
-        if sidecar.exists() {
-            let _ = fs::remove_file(sidecar);
+        let mut attempts = 0;
+        while sidecar.exists() {
+            match fs::remove_file(&sidecar) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    attempts += 1;
+                    if attempts >= 25 {
+                        return Err(e.into());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn swap_file_safely(src: &Path, dest: &Path) -> AppResult<()> {
+    let swap_bak = dest.with_extension("db.swap-bak");
+    let mut moved_old = false;
+    let mut attempts = 0;
+
+    if cfg!(windows) && dest.exists() {
+        let _ = fs::remove_file(&swap_bak);
+        loop {
+            match fs::rename(dest, &swap_bak) {
+                Ok(()) => {
+                    moved_old = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    attempts += 1;
+                    if attempts >= 20 {
+                        return Err(e.into());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+
+    attempts = 0;
+    loop {
+        match fs::rename(src, dest) {
+            Ok(()) => {
+                if moved_old {
+                    let _ = fs::remove_file(&swap_bak);
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                attempts += 1;
+                if attempts >= 20 {
+                    // Roll back previous live DB if we moved it aside
+                    if moved_old {
+                        let _ = fs::rename(&swap_bak, dest);
+                    }
+                    return Err(e.into());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
         }
     }
 }
@@ -315,8 +490,10 @@ fn list_backups_in_dir(dir: &Path) -> AppResult<Vec<BackupFileInfo>> {
 }
 
 fn normalize_path_cmp(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let trimmed = s.trim_end_matches('/');
+    let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved.to_string_lossy().replace('\\', "/");
+    let stripped = s.strip_prefix("//?/").unwrap_or(&s);
+    let trimmed = stripped.trim_end_matches('/');
     if cfg!(windows) {
         trimmed.to_lowercase()
     } else {

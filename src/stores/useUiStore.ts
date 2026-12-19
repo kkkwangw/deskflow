@@ -1,7 +1,9 @@
 import { create } from "zustand";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ipc, type FsEntry } from "@/lib/ipc";
 
 export type ThemeMode = "light" | "dark" | "system";
+export type CanvasEdgeStyle = "bezier" | "step";
 
 export interface PreviewTarget {
   name: string;
@@ -14,6 +16,50 @@ export interface PreviewTarget {
 }
 
 const THEME_STORAGE_KEY = "deskflow:theme";
+const EDGE_STYLE_STORAGE_KEY = "deskflow:canvasEdgeStyle";
+const UI_SCALE_STORAGE_KEY = "deskflow:uiScale";
+export const DEFAULT_UI_SCALE = 1.1;
+
+let mediaListenerAttached = false;
+
+export function clampUiScale(scale: number): number {
+  if (!Number.isFinite(scale)) return DEFAULT_UI_SCALE;
+  return Math.round(Math.max(0.9, Math.min(1.5, scale)) * 100) / 100;
+}
+
+function loadStoredScale(): number {
+  try {
+    const raw = localStorage.getItem(UI_SCALE_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 2) {
+        return clampUiScale(parsed);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_UI_SCALE;
+}
+
+function applyUiScale(scale: number) {
+  const clamped = clampUiScale(scale);
+  getCurrentWebview()
+    .setZoom(clamped)
+    .catch(() => {
+      document.documentElement.style.fontSize = `${(16 * clamped).toFixed(1)}px`;
+    });
+}
+
+function loadStoredEdgeStyle(): CanvasEdgeStyle {
+  try {
+    const v = localStorage.getItem(EDGE_STYLE_STORAGE_KEY);
+    if (v === "bezier" || v === "step") return v;
+  } catch {
+    // ignore
+  }
+  return "bezier";
+}
 
 function applyThemeClass(mode: ThemeMode) {
   const prefersDark =
@@ -35,6 +81,7 @@ function loadStoredTheme(): ThemeMode {
 
 interface UiState {
   theme: ThemeMode;
+  uiScale: number;
   platformOs: "windows" | "macos" | "linux";
   sidebarCollapsed: boolean;
   commandPaletteOpen: boolean;
@@ -42,7 +89,10 @@ interface UiState {
   previewWidth: number;
   previewFullscreen: boolean;
   closeToTray: boolean;
+  canvasEdgeStyle: CanvasEdgeStyle;
   setTheme: (mode: ThemeMode) => void;
+  setUiScale: (scale: number) => void;
+  setCanvasEdgeStyle: (style: CanvasEdgeStyle) => void;
   initPlatformAndTheme: () => Promise<void>;
   setSidebarCollapsed: (v: boolean) => void;
   toggleSidebar: () => void;
@@ -51,10 +101,12 @@ interface UiState {
   setPreviewWidth: (w: number) => void;
   setPreviewFullscreen: (v: boolean) => void;
   setCloseToTray: (v: boolean) => Promise<void>;
+  refreshDesktopSettings: () => Promise<void>;
 }
 
 export const useUiStore = create<UiState>((set) => ({
   theme: loadStoredTheme(),
+  uiScale: loadStoredScale(),
   platformOs: "windows",
   sidebarCollapsed: false,
   commandPaletteOpen: false,
@@ -62,6 +114,28 @@ export const useUiStore = create<UiState>((set) => ({
   previewWidth: 420,
   previewFullscreen: false,
   closeToTray: false,
+  canvasEdgeStyle: loadStoredEdgeStyle(),
+
+  setUiScale: (scale) => {
+    const clamped = clampUiScale(scale);
+    try {
+      localStorage.setItem(UI_SCALE_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+    applyUiScale(clamped);
+    set({ uiScale: clamped });
+    ipc.settingsSet("ui.scale", clamped).catch(() => {});
+  },
+
+  setCanvasEdgeStyle: (style) => {
+    try {
+      localStorage.setItem(EDGE_STYLE_STORAGE_KEY, style);
+    } catch {
+      // ignore
+    }
+    set({ canvasEdgeStyle: style });
+  },
 
   setTheme: (mode) => {
     try {
@@ -75,11 +149,31 @@ export const useUiStore = create<UiState>((set) => ({
   },
 
   initPlatformAndTheme: async () => {
+    const hasLocalTheme = (() => {
+      try {
+        return localStorage.getItem(THEME_STORAGE_KEY) !== null;
+      } catch {
+        return false;
+      }
+    })();
+    const hasLocalScale = (() => {
+      try {
+        return localStorage.getItem(UI_SCALE_STORAGE_KEY) !== null;
+      } catch {
+        return false;
+      }
+    })();
+
     applyThemeClass(loadStoredTheme());
-    const media = window.matchMedia?.("(prefers-color-scheme: dark)");
-    media?.addEventListener?.("change", () => {
-      if (loadStoredTheme() === "system") applyThemeClass("system");
-    });
+    applyUiScale(loadStoredScale());
+
+    if (!mediaListenerAttached) {
+      mediaListenerAttached = true;
+      const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+      media?.addEventListener?.("change", () => {
+        if (loadStoredTheme() === "system") applyThemeClass("system");
+      });
+    }
 
     try {
       const [plat, settings] = await Promise.all([
@@ -88,7 +182,27 @@ export const useUiStore = create<UiState>((set) => ({
       ]);
       const os = plat.os === "macos" ? "macos" : plat.os === "linux" ? "linux" : "windows";
       const closeToTray = settings["desktop.closeToTray"] === true;
-      set({ platformOs: os, closeToTray });
+
+      const patch: Partial<UiState> = { platformOs: os, closeToTray };
+
+      if (!hasLocalTheme) {
+        const savedTheme = settings["ui.theme"];
+        if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
+          applyThemeClass(savedTheme);
+          patch.theme = savedTheme;
+        }
+      }
+
+      if (!hasLocalScale) {
+        const savedScale = settings["ui.scale"];
+        if (typeof savedScale === "number" && Number.isFinite(savedScale)) {
+          const clamped = clampUiScale(savedScale);
+          applyUiScale(clamped);
+          patch.uiScale = clamped;
+        }
+      }
+
+      set(patch);
     } catch {
       // fallback in browser preview
     }
@@ -117,5 +231,13 @@ export const useUiStore = create<UiState>((set) => ({
   setCloseToTray: async (enabled) => {
     await ipc.desktopSetCloseToTray(enabled);
     set({ closeToTray: enabled });
+  },
+  refreshDesktopSettings: async () => {
+    try {
+      const settings = await ipc.settingsGetAll();
+      set({ closeToTray: settings["desktop.closeToTray"] === true });
+    } catch {
+      // ignore
+    }
   },
 }));

@@ -54,7 +54,11 @@ export function basename(p: string): string {
 export function dirname(p: string): string {
   const clean = p.replace(/[\\/]+$/, "");
   const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
-  return idx > 0 ? clean.slice(0, idx) : clean;
+  if (idx < 0) return clean;
+  if (idx === 0) return clean.slice(0, 1);
+  const head = clean.slice(0, idx);
+  if (/^[a-zA-Z]:$/.test(head)) return `${head}${clean[idx]}`;
+  return head;
 }
 
 export function joinPath(base: string, ...parts: string[]): string {

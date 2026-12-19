@@ -1,22 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Background,
   BackgroundVariant,
   BaseEdge,
-  Controls,
   EdgeLabelRenderer,
   Handle,
-  MarkerType,
   MiniMap,
-  NodeResizer,
   Panel,
   Position,
   ReactFlow,
   ReactFlowProvider,
   addEdge,
   getBezierPath,
+  getSmoothStepPath,
   useEdgesState,
   useNodesState,
   useReactFlow,
@@ -30,54 +27,110 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
-  ArrowLeft,
+  Archive,
+  Calendar,
+  CheckSquare,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
+  Copy,
+  Edit3,
   ExternalLink,
   Eye,
+  EyeOff,
   FilePlus,
   Folder,
   FolderInput,
-  FolderOpen,
   FolderPlus,
   FolderSearch,
-  Globe,
+  FolderTree,
+  FoldVertical,
   GripHorizontal,
+  Info,
   LayoutGrid,
-  Link2,
+  Map as MapIcon,
   Maximize2,
-  RefreshCw,
+  Minus,
+  Palette,
+  Pin,
+  Plus,
   Search,
   StickyNote,
   Trash2,
+  UnfoldVertical,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   ipc,
   type FsEntry,
   type ProjectLocationRecord,
+  type ProjectRecord,
   type SaveCanvasEdgeInput,
   type SaveCanvasNodeInput,
 } from "@/lib/ipc";
-import { basename, formatBytes, formatRelativeTime, normalizePath } from "@/lib/format";
+import { collectRelativeFolderTree } from "@/lib/fsHelpers";
+import { basename, dirname, formatBytes, formatRelativeTime, normalizePath, safeJsonParse } from "@/lib/format";
 import { useFileStore } from "@/stores/useFileStore";
-import { useUiStore } from "@/stores/useUiStore";
+import { useProjectStore } from "@/stores/useProjectStore";
+import { useTodoStore } from "@/stores/useTodoStore";
+import { useUiStore, type CanvasEdgeStyle } from "@/stores/useUiStore";
 import { Button } from "@/components/ui/Button";
+import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
 import { Dialog } from "@/components/ui/Dialog";
-import { Input } from "@/components/ui/Input";
+import { Input, Textarea } from "@/components/ui/Input";
+import { LiquidTabs } from "@/components/ui/LiquidGlass";
 import { FileThumb, isPreviewableImageExt } from "@/components/FileThumb";
+import { ArchiveDialog, type ArchiveTarget } from "@/components/ArchiveDialog";
+import { MoveToFolderDialog, type MoveTargetItem } from "@/components/MoveToFolderDialog";
+
+const CtrlDropTargetContext = createContext<string | null>(null);
+const PlacingNoteContext = createContext(false);
 
 const DND_MIME = "application/x-deskflow-path";
 const RECENT_MS = 48 * 3600 * 1000;
-const FOLDER_COLORS = ["#f59e0b", "#3b82f6", "#10b981", "#8b5cf6", "#f43f5e", "#64748b"];
-const NOTE_COLORS = ["#fef9c3", "#dbeafe", "#dcfce7", "#fce7f3", "#f3f4f6"];
+
+// Soft Morandi-pastel glass tints (matching airy Apple / Image #4 feel)
+const PASTEL_TINTS = [
+  { id: "sand", dot: "#d4a359", bg: "rgba(254, 243, 215, 0.72)", border: "rgba(212, 163, 89, 0.32)", icon: "#c28836", darkBg: "rgba(180, 130, 50, 0.16)" },
+  { id: "mist", dot: "#6096d6", bg: "rgba(224, 239, 255, 0.72)", border: "rgba(96, 150, 214, 0.32)", icon: "#3f7bc4", darkBg: "rgba(70, 130, 210, 0.16)" },
+  { id: "sage", dot: "#52a882", bg: "rgba(220, 245, 234, 0.72)", border: "rgba(82, 168, 130, 0.32)", icon: "#348a64", darkBg: "rgba(60, 165, 120, 0.16)" },
+  { id: "lilac", dot: "#907ad6", bg: "rgba(237, 232, 255, 0.72)", border: "rgba(144, 122, 214, 0.32)", icon: "#735cc4", darkBg: "rgba(130, 105, 210, 0.16)" },
+  { id: "blush", dot: "#d67b8e", bg: "rgba(255, 230, 236, 0.72)", border: "rgba(214, 123, 142, 0.32)", icon: "#c05870", darkBg: "rgba(205, 95, 120, 0.16)" },
+  { id: "slate", dot: "#7c8899", bg: "rgba(235, 239, 245, 0.72)", border: "rgba(124, 136, 153, 0.3)", icon: "#5e6a7b", darkBg: "rgba(120, 135, 155, 0.16)" },
+];
+
+const NOTE_COLORS = [
+  "rgba(254, 248, 210, 0.9)",
+  "rgba(226, 240, 255, 0.9)",
+  "rgba(224, 246, 233, 0.9)",
+  "rgba(252, 232, 241, 0.9)",
+];
+
+const STATUS_META: Record<string, { label: string; cls: string }> = {
+  active: { label: "进行中", cls: "bg-indigo-500/14 text-indigo-600 dark:text-indigo-300" },
+  paused: { label: "已搁置", cls: "bg-amber-500/14 text-amber-700 dark:text-amber-300" },
+  done: { label: "已完成", cls: "bg-emerald-500/14 text-emerald-700 dark:text-emerald-300" },
+  archived: { label: "已归档", cls: "bg-zinc-500/14 text-zinc-500 dark:text-zinc-400" },
+};
+
+const MAX_MANUAL_DEPTH = 20;
+const PER_FOLDER_LIMIT = 60;
 
 export interface ProjectCanvasProps {
-  projectId: string;
+  project: ProjectRecord;
+  projectArchiveCount: number;
+  projectTodoCount: number;
   locations: ProjectLocationRecord[];
-  initialRoot?: string;
-  onBindLocation?: () => void;
-  onOpenFolderInWorkbench?: (dirPath: string) => void;
+  activeRoot: string;
+  onSelectRoot: (root: string) => void;
+  onBindLocation: () => void;
+  onApplyStandardTemplate: () => void;
+  onOpenFolderInList: (dirPath: string) => void;
+  onEditProject: () => void;
+  onOpenArchives: () => void;
+  onOpenTodos: () => void;
 }
 
 type SavedNodeMeta = {
@@ -88,30 +141,56 @@ type SavedNodeMeta = {
   width: number | null;
   height: number | null;
   data: Record<string, unknown>;
-  parentGroupId: string | null;
   zIndex: number;
 };
 
 type CanvasNodeData = {
   title?: string;
   text?: string;
-  url?: string;
   color?: string;
+  tintIdx?: number;
   filePath?: string;
   ext?: string;
   size?: number;
   modified?: number | null;
+  progress?: number;
+  childCount?: number;
+  expanded?: boolean;
+  previewItems?: FsEntry[];
+  hasRecent?: boolean;
+  childSummary?: string;
+  pinned?: boolean;
+  nodeNote?: string;
+  autoFocus?: boolean;
   isDiskSynced?: boolean;
-  collapsed?: boolean;
-  children?: FsEntry[];
   projectId?: string;
+  project?: ProjectRecord;
+  projectArchiveCount?: number;
+  projectTodoCount?: number;
+  locationCount?: number;
   onPatch?: (id: string, patch: Record<string, unknown>) => void;
   onDelete?: (id: string) => void;
-  onDrillDir?: (dirPath: string) => void;
+  onToggleExpand?: (dirPath: string) => void;
   onCreateFileInDir?: (dirPath: string) => void;
-  onOpenInWorkbench?: (dirPath: string) => void;
+  onOpenInList?: (dirPath: string) => void;
+  onArchiveEntry?: (entry: FsEntry) => void;
+  onDeleteEntry?: (entry: FsEntry) => void;
+  onAddNoteBesideNode?: (nodeId: string) => void;
   onDropFileToFolder?: (srcPath: string, targetDir: string) => void;
+  onBindLocation?: () => void;
+  onPreviewNode?: (entry: FsEntry) => void;
+  onEditProject?: () => void;
+  onOpenArchives?: () => void;
+  onOpenTodos?: () => void;
 };
+
+function formatCompactTime(ms?: number | null): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 
 type CanvasEdgeData = {
   label?: string;
@@ -129,15 +208,193 @@ function extOf(p: string) {
   return idx > 0 ? name.slice(idx + 1).toLowerCase() : "";
 }
 
-function FolderCardNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>) {
-  const setPreviewTarget = useUiStore((s) => s.setPreviewTarget);
-  const [dropActive, setDropActive] = useState(false);
+function legacyDiskId(isDir: boolean, rawPath: string): string {
+  return `${isDir ? "dir" : "file"}:${normalizePath(rawPath)}`;
+}
 
+function scopedDiskId(projectId: string, isDir: boolean, rawPath: string): string {
+  return `${isDir ? "dir" : "file"}:${projectId}::${normalizePath(rawPath)}`;
+}
+
+/* ---------- Custom Mind-Map Nodes ---------- */
+
+function ProjectRootNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>) {
+  const dropTargetId = useContext(CtrlDropTargetContext);
+  const isDropActive = dropTargetId === id;
+  return (
+    <div
+      className={`lg-card relative w-[228px] p-4 text-[var(--text-primary)] transition-all ${
+        isDropActive
+          ? "ring-2 ring-[var(--accent)] scale-[1.03] shadow-lg"
+          : selected
+          ? "ring-2 ring-[var(--accent)]/40"
+          : ""
+      }`}
+    >
+      {isDropActive && (
+        <div className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[10.5px] font-medium text-white shadow">
+          松开移入项目根目录
+        </div>
+      )}
+      <Handle type="source" position={Position.Left} id="l" />
+      <Handle type="source" position={Position.Right} id="r" />
+      <div className="flex items-center gap-2.5">
+        <span className="lg-primary flex size-8 shrink-0 items-center justify-center rounded-xl text-xs font-bold">
+          <Folder className="size-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[14px] font-semibold tracking-tight">{data.title}</div>
+          <div className="text-[11px] text-[var(--text-muted)]">
+            {data.childCount ?? 0} 个一级项目
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-3 flex items-center gap-2">
+        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--bg-muted)]">
+          <div
+            className="h-full rounded-full bg-[var(--accent)]"
+            style={{ width: `${data.progress ?? 0}%` }}
+          />
+        </div>
+        <span className="text-[10.5px] tabular-nums text-[var(--text-muted)]">
+          {data.progress ?? 0}%
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function ProjectInfoNode({ data, selected }: NodeProps<Node<CanvasNodeData>>) {
+  const proj = data.project;
+  if (!proj) return null;
+  const status = STATUS_META[proj.status] ?? STATUS_META.active;
+  const tags = safeJsonParse<string[]>(proj.tagsJson, []);
+  const archiveCount = data.projectArchiveCount ?? 0;
+  const todoCount = data.projectTodoCount ?? 0;
+  const locCount = data.locationCount ?? 0;
+
+  return (
+    <div
+      className={`lg-card relative w-[264px] p-3.5 text-[var(--text-primary)] transition-shadow ${
+        selected ? "ring-2 ring-[var(--accent)]/40" : ""
+      }`}
+    >
+      <Handle type="target" position={Position.Right} id="r" />
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+          <Info className="size-3.5 text-[var(--accent)]" />
+          <span>项目信息</span>
+          <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${status.cls}`}>
+            {status.label}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            data.onEditProject?.();
+          }}
+          className="nodrag inline-flex items-center gap-0.5 rounded-full bg-[var(--bg-muted)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--accent)] cursor-pointer"
+          title="编辑项目信息"
+        >
+          <Edit3 className="size-2.5" />
+          <span>编辑</span>
+        </button>
+      </div>
+
+      <p className="mt-2 line-clamp-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+        {proj.summary?.trim() || "点击右上角「编辑」补充项目简介与备注…"}
+      </p>
+
+      <div className="mt-2.5 flex flex-wrap gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-muted)]/80 px-2 py-0.5 tabular-nums">
+          <Calendar className="size-2.5" />
+          {proj.dueDate ? `截止 ${proj.dueDate.slice(0, 10)}` : "未设截止日"}
+        </span>
+        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-muted)]/80 px-2 py-0.5 tabular-nums">
+          <Folder className="size-2.5 text-amber-500" />
+          {locCount} 目录
+        </span>
+        {proj.updatedAt && (
+          <span className="rounded-full bg-[var(--bg-muted)]/80 px-2 py-0.5 tabular-nums">
+            更新 {formatRelativeTime(proj.updatedAt)}
+          </span>
+        )}
+      </div>
+
+      {tags.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1">
+          {tags.slice(0, 4).map((t) => (
+            <span
+              key={t}
+              className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] text-[var(--accent)] dark:text-indigo-300"
+            >
+              #{t}
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div className="mt-2.5 flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            data.onOpenArchives?.();
+          }}
+          className="nodrag flex flex-1 items-center justify-center gap-1 rounded-full bg-[var(--bg-muted)]/75 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer"
+        >
+          <Archive className="size-3 text-sky-500" />
+          <span>归档</span>
+          <span className="tabular-nums opacity-75">{archiveCount}</span>
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            data.onOpenTodos?.();
+          }}
+          className="nodrag flex flex-1 items-center justify-center gap-1 rounded-full bg-[var(--bg-muted)]/75 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer"
+        >
+          <CheckSquare className="size-3 text-emerald-500" />
+          <span>待办</span>
+          <span className="tabular-nums opacity-75">{todoCount}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function BindPromptNode({ data }: NodeProps<Node<CanvasNodeData>>) {
+  return (
+    <button
+      type="button"
+      onClick={() => data.onBindLocation?.()}
+      className="nodrag flex w-[216px] flex-col items-center gap-2 rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--glass-surface)] px-5 py-4 text-center backdrop-blur-md transition-all hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
+    >
+      <Handle type="target" position={Position.Left} />
+      <span className="flex size-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
+        <FolderPlus className="size-4" />
+      </span>
+      <div className="text-[13px] font-medium text-[var(--text-primary)]">关联项目文件夹</div>
+      <div className="text-[11px] text-[var(--text-muted)]">
+        绑定后自动生成目录导图
+      </div>
+    </button>
+  );
+}
+
+function FolderTreeNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>) {
+  const [dropActive, setDropActive] = useState(false);
+  const ctrlDropTargetId = useContext(CtrlDropTargetContext);
+  const placingNote = useContext(PlacingNoteContext);
+  const isDropHighlight = dropActive || ctrlDropTargetId === id;
+  const tint = PASTEL_TINTS[(data.tintIdx ?? 0) % PASTEL_TINTS.length];
   const dirPath = data.filePath ?? "";
-  const accent = data.color || FOLDER_COLORS[0];
-  const children = data.children ?? [];
-  const collapsed = !!data.collapsed;
-  const hasRecent = children.some((c) => isRecentlyModified(c.modified)) || isRecentlyModified(data.modified);
+  const expanded = !!data.expanded;
+  const previewItems = data.previewItems ?? [];
+  const count = data.childCount ?? 0;
 
   const handleDragOver = (e: React.DragEvent) => {
     if (e.dataTransfer.types.includes(DND_MIME)) {
@@ -167,389 +424,327 @@ function FolderCardNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>)
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`group relative w-[280px] overflow-hidden rounded-xl border bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm transition-all ${
-        dropActive
-          ? "border-[var(--accent)] ring-2 ring-[var(--accent)] scale-[1.01]"
+      onDoubleClick={() => dirPath && data.onToggleExpand?.(dirPath)}
+      style={
+        {
+          "--folder-bg-light": tint.bg,
+          "--folder-bg-dark": tint.darkBg,
+          borderColor: isDropHighlight || selected ? "var(--accent)" : tint.border,
+        } as CSSProperties
+      }
+      className={`df-folder-node group relative w-[240px] rounded-2xl border backdrop-blur-md transition-all ${
+        isDropHighlight
+          ? "ring-2 ring-[var(--accent)] scale-[1.02] shadow-lg"
           : selected
-          ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/25 shadow-md"
-          : "border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
+          ? "ring-2 ring-[var(--accent)]/35 shadow-md"
+          : "shadow-[0_4px_16px_-8px_rgba(15,23,42,0.12),inset_0_1px_0_rgba(255,255,255,0.65)] hover:shadow-[0_8px_22px_-8px_rgba(15,23,42,0.18)]"
       }`}
     >
-      <Handle type="target" position={Position.Left} className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="source" position={Position.Right} className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="target" position={Position.Top} id="t-top" className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="source" position={Position.Bottom} id="s-bot" className="!size-2.5 !bg-[var(--accent)]" />
+      {ctrlDropTargetId === id && (
+        <div className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[10.5px] font-medium text-white shadow">
+          松开移入此目录
+        </div>
+      )}
+      <Handle type="target" position={Position.Left} />
+      <Handle type="source" position={Position.Right} />
 
-      {/* Colored top accent bar */}
-      <div className="h-1.5 w-full" style={{ backgroundColor: accent }} />
+      <div className="flex items-start gap-2 px-3 py-2">
+        <Folder className="mt-0.5 size-4 shrink-0" style={{ color: tint.icon }} />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span
+              className="min-w-0 flex-1 truncate text-[13px] font-semibold text-[var(--text-primary)]"
+              title={dirPath}
+            >
+              {data.title || basename(dirPath)}
+            </span>
+            {data.pinned && (
+              <Pin className="size-3 shrink-0 text-amber-500" aria-label="已置顶" />
+            )}
+            {data.hasRecent && (
+              <span className="shrink-0 rounded-full bg-emerald-500/18 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                新
+              </span>
+            )}
+            <span className="shrink-0 rounded-full bg-black/5 px-1.5 py-0.5 text-[10.5px] tabular-nums text-[var(--text-secondary)] dark:bg-white/10">
+              {count}
+            </span>
+          </div>
+          {(data.childSummary || data.modified) && (
+            <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] tabular-nums text-[var(--text-muted)]">
+              <span className="truncate">{data.childSummary || "空目录"}</span>
+              {data.modified && <span className="shrink-0">{formatCompactTime(data.modified)}</span>}
+            </div>
+          )}
+          {data.nodeNote && (
+            <div
+              className="mt-1 truncate rounded-md bg-black/5 px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] dark:bg-white/8"
+              title={data.nodeNote}
+            >
+              {data.nodeNote}
+            </div>
+          )}
+        </div>
+      </div>
 
-      {/* Header */}
-      <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-2.5 py-2">
+      {/* Preview top 3 items when collapsed */}
+      {!expanded && previewItems.length > 0 && (
+        <div className="border-t border-black/5 px-2.5 py-1.5 dark:border-white/8">
+          {previewItems.slice(0, 3).map((item) => (
+            <button
+              key={item.path}
+              type="button"
+              draggable={!item.isDir}
+              onDragStart={(e) => {
+                if (item.isDir) return;
+                e.dataTransfer.setData(DND_MIME, item.path);
+                e.dataTransfer.effectAllowed = "move";
+              }}
+              onClick={(e) => {
+                if (placingNote) return;
+                e.stopPropagation();
+                data.onPreviewNode?.(item);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                if (item.isDir) data.onToggleExpand?.(dirPath);
+                else ipc.fsOpen(item.path).catch((err) => toast.error(String(err)));
+              }}
+              className="nodrag flex w-full items-center gap-1.5 rounded-lg px-1 py-0.5 text-left text-[11px] text-[var(--text-secondary)] hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+            >
+              <FileThumb
+                path={item.path}
+                ext={item.ext}
+                isDir={item.isDir}
+                className="size-3.5 shrink-0 overflow-hidden rounded-xs"
+                iconClassName="size-3"
+              />
+              <span className="truncate">{item.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Subtle hover toolbar */}
+      <div className="nodrag absolute -top-3.5 right-2 hidden items-center gap-0.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-surface-strong)] px-1.5 py-0.5 shadow-sm backdrop-blur-md group-hover:flex group-focus-within:flex">
+        {PASTEL_TINTS.map((t, idx) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              data.onPatch?.(id, { tintIdx: idx });
+            }}
+            style={{ backgroundColor: t.dot }}
+            className="size-2.5 rounded-full opacity-75 hover:opacity-100 hover:scale-125 cursor-pointer"
+            title="切换色调"
+          />
+        ))}
+        <span className="mx-0.5 h-3 w-px bg-[var(--border-subtle)]" />
         <button
           type="button"
-          onClick={() => data.onPatch?.(id, { collapsed: !collapsed })}
-          className="nodrag flex size-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
-          title={collapsed ? "展开目录" : "折叠目录"}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (dirPath) data.onCreateFileInDir?.(dirPath);
+          }}
+          className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          title="在此目录新建文件"
         >
-          {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+          <FilePlus className="size-3" />
         </button>
-        <Folder className="size-4 shrink-0" style={{ color: accent }} />
         <button
           type="button"
-          onDoubleClick={() => dirPath && data.onDrillDir?.(dirPath)}
-          onClick={() =>
-            dirPath &&
-            setPreviewTarget(
-              {
+          onClick={(e) => {
+            e.stopPropagation();
+            if (dirPath) data.onOpenInList?.(dirPath);
+          }}
+          className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          title="在列表中打开"
+        >
+          <FolderSearch className="size-3" />
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            data.onAddNoteBesideNode?.(id);
+          }}
+          className="rounded p-0.5 text-[var(--text-muted)] hover:text-amber-500 cursor-pointer"
+          title="在此目录旁添加便签（仅 Deskflow 展示）"
+        >
+          <StickyNote className="size-3" />
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (dirPath) {
+              data.onArchiveEntry?.({
                 name: data.title || basename(dirPath),
                 path: dirPath,
                 isDir: true,
                 size: 0,
                 modified: data.modified ?? null,
                 ext: "",
-              },
-              data.projectId
-            )
-          }
-          className="nodrag min-w-0 flex-1 truncate text-left text-[12.5px] font-semibold hover:text-[var(--accent)] cursor-pointer"
-          title={`${data.title || basename(dirPath)}\n单击预览概览 · 双击进入子目录`}
+                isHidden: false,
+              });
+            }
+          }}
+          className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer"
+          title="归档此目录"
         >
-          {data.title || basename(dirPath)}
+          <Archive className="size-3" />
         </button>
-        {hasRecent && (
-          <span
-            title="48 小时内有改动"
-            className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-600 dark:text-emerald-400"
-          >
-            新
-          </span>
-        )}
-        <span className="shrink-0 rounded bg-[var(--bg-muted)] px-1.5 py-0.5 text-[10px] tabular-nums text-[var(--text-muted)]">
-          {children.length}
-        </span>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (dirPath) {
+              data.onDeleteEntry?.({
+                name: data.title || basename(dirPath),
+                path: dirPath,
+                isDir: true,
+                size: 0,
+                modified: data.modified ?? null,
+                ext: "",
+                isHidden: false,
+              });
+            }
+          }}
+          className="rounded p-0.5 text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
+          title="删除目录（移入回收站）"
+        >
+          <Trash2 className="size-3" />
+        </button>
       </div>
 
-      {/* Action mini bar */}
-      <div className="nodrag flex items-center justify-between gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-2.5 py-1">
-        <div className="flex items-center gap-1">
-          {FOLDER_COLORS.map((c) => (
-            <button
-              key={c}
-              type="button"
-              onClick={() => data.onPatch?.(id, { color: c })}
-              style={{ backgroundColor: c }}
-              className={`size-2.5 rounded-full cursor-pointer transition-transform ${
-                accent === c ? "scale-125 ring-1 ring-black/40" : "opacity-65 hover:opacity-100"
-              }`}
-              title="切换卡片配色"
-            />
-          ))}
-        </div>
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => dirPath && data.onDrillDir?.(dirPath)}
-            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-            title="进入此文件夹"
-          >
-            <FolderOpen className="size-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => dirPath && data.onCreateFileInDir?.(dirPath)}
-            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-            title="在此文件夹新建文件"
-          >
-            <FilePlus className="size-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => dirPath && data.onOpenInWorkbench?.(dirPath)}
-            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-            title="在文件工作台打开"
-          >
-            <FolderInput className="size-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => dirPath && ipc.fsReveal(dirPath).catch((e) => toast.error(String(e)))}
-            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-            title="在文件管理器中定位"
-          >
-            <FolderSearch className="size-3" />
-          </button>
-        </div>
-      </div>
-
-      {/* Expanded file list */}
-      {!collapsed && (
-        <div className="nodrag nowheel max-h-56 overflow-y-auto p-1.5">
-          {dropActive && (
-            <div className="mb-1 rounded-lg border border-dashed border-[var(--accent)] bg-[var(--accent-soft)] py-1.5 text-center text-[11px] font-medium text-[var(--accent)]">
-              松开即可移动文件到此文件夹
-            </div>
-          )}
-          {children.length === 0 ? (
-            <div className="py-5 text-center text-[11px] text-[var(--text-muted)]">
-              空文件夹（可拖入文件卡片移动至此）
-            </div>
-          ) : (
-            <div className="flex flex-col gap-0.5">
-              {children.slice(0, 30).map((child) => (
-                <div
-                  key={child.path}
-                  draggable={!child.isDir}
-                  onDragStart={(e) => {
-                    if (child.isDir) return;
-                    e.dataTransfer.setData(DND_MIME, child.path);
-                    e.dataTransfer.effectAllowed = "move";
-                  }}
-                  onClick={() => setPreviewTarget(child, data.projectId)}
-                  onDoubleClick={() =>
-                    child.isDir
-                      ? data.onDrillDir?.(child.path)
-                      : ipc.fsOpen(child.path).catch((e) => toast.error(String(e)))
-                  }
-                  className="flex items-center gap-2 rounded-lg px-1.5 py-1 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
-                  title={`${child.name}\n单击预览 · 双击打开${child.isDir ? "子目录" : " · 拖动到其他文件夹卡片可移动"}`}
-                >
-                  <FileThumb
-                    path={child.path}
-                    ext={child.ext}
-                    isDir={child.isDir}
-                    className="size-5 shrink-0 overflow-hidden rounded"
-                    iconClassName="size-4"
-                  />
-                  <span className="min-w-0 flex-1 truncate text-[11.5px]">{child.name}</span>
-                  <span className="shrink-0 text-[10px] tabular-nums text-[var(--text-muted)]">
-                    {child.isDir ? "目录" : formatBytes(child.size)}
-                  </span>
-                </div>
-              ))}
-              {children.length > 30 && (
-                <button
-                  type="button"
-                  onClick={() => dirPath && data.onDrillDir?.(dirPath)}
-                  className="mt-0.5 rounded-lg py-1 text-center text-[10.5px] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
-                >
-                  还有 {children.length - 30} 项，点击进入查看全部
-                </button>
-              )}
-            </div>
-          )}
-        </div>
+      {/* Expand/Collapse circular toggle on right edge */}
+      {count > 0 && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (dirPath) data.onToggleExpand?.(dirPath);
+          }}
+          title={expanded ? "收起分支" : `展开 ${count} 个子项`}
+          className="nodrag absolute top-1/2 -right-3 flex size-6 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--glass-surface-strong)] text-[var(--text-secondary)] shadow-xs backdrop-blur-md transition-transform hover:scale-110 hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+        >
+          {expanded ? <Minus className="size-3" /> : <Plus className="size-3" />}
+        </button>
       )}
     </div>
   );
 }
 
-function FileCardNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>) {
-  const setPreviewTarget = useUiStore((s) => s.setPreviewTarget);
+function FileTreeNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>) {
+  const placingNote = useContext(PlacingNoteContext);
   const path = data.filePath ?? "";
   const name = data.title || basename(path);
   const ext = data.ext ?? extOf(path);
   const isImage = isPreviewableImageExt(ext);
   const recent = isRecentlyModified(data.modified);
 
-  return (
-    <div
-      onDoubleClick={() => path && ipc.fsOpen(path).catch((e) => toast.error(String(e)))}
-      className={`group relative w-[210px] overflow-hidden rounded-xl border bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm transition-shadow ${
-        selected ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/30 shadow-md" : "border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
-      }`}
-    >
-      <Handle type="target" position={Position.Left} className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="source" position={Position.Right} className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="target" position={Position.Top} id="t-top" className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="source" position={Position.Bottom} id="s-bot" className="!size-2.5 !bg-[var(--accent)]" />
-
-      {/* Thumbnail or Icon Header */}
-      <button
-        type="button"
-        onClick={() =>
-          path &&
-          setPreviewTarget(
-            {
-              name,
-              path,
-              isDir: false,
-              size: data.size ?? 0,
-              modified: data.modified ?? null,
-              ext,
-            },
-            data.projectId
-          )
-        }
-        className="nodrag block w-full cursor-pointer bg-[var(--bg-canvas)]"
-      >
-        {isImage ? (
-          <FileThumb path={path} ext={ext} className="h-28 w-full" iconClassName="size-8" />
-        ) : (
-          <div className="flex h-16 w-full items-center justify-center gap-2 border-b border-[var(--border-subtle)]">
-            <FileThumb path={path} ext={ext} className="size-9" iconClassName="size-8" />
-            {ext && (
-              <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-secondary)]">
-                {ext}
-              </span>
-            )}
-          </div>
-        )}
-      </button>
-
-      <div className="p-2.5">
-        <div className="flex items-start justify-between gap-1.5">
-          <div className="min-w-0 flex-1 truncate text-xs font-semibold" title={path}>
-            {name}
-          </div>
-          {recent && (
-            <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-600 dark:text-emerald-400">
-              新
-            </span>
-          )}
-        </div>
-        <div className="mt-0.5 flex items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
-          {typeof data.size === "number" && data.size > 0 && (
-            <span className="tabular-nums">{formatBytes(data.size)}</span>
-          )}
-          {data.modified && <span>{formatRelativeTime(data.modified)}</span>}
-        </div>
-
-        <div className="nodrag mt-2 flex items-center justify-between gap-1 border-t border-[var(--border-subtle)] pt-1.5">
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              onClick={() =>
-                path &&
-                setPreviewTarget(
-                  {
-                    name,
-                    path,
-                    isDir: false,
-                    size: data.size ?? 0,
-                    modified: data.modified ?? null,
-                    ext,
-                  },
-                  data.projectId
-                )
-              }
-              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)] cursor-pointer"
-              title="预览"
-            >
-              <Eye className="size-3" />
-              预览
-            </button>
-            <button
-              type="button"
-              onClick={() => path && ipc.fsOpen(path).catch((e) => toast.error(String(e)))}
-              className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              title="用系统程序打开"
-            >
-              <ExternalLink className="size-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => path && ipc.fsReveal(path).catch((e) => toast.error(String(e)))}
-              className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              title="定位文件"
-            >
-              <FolderSearch className="size-3" />
-            </button>
-          </div>
-
-          <div className="flex items-center gap-0.5">
-            {data.isDiskSynced && path && (
-              <div
-                draggable
-                onDragStart={(e) => {
-                  e.dataTransfer.setData(DND_MIME, path);
-                  e.dataTransfer.effectAllowed = "move";
-                }}
-                title="按住拖放到任意文件夹卡片中移动文件"
-                className="flex cursor-grab items-center gap-0.5 rounded bg-[var(--bg-muted)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-secondary)] active:cursor-grabbing"
-              >
-                <GripHorizontal className="size-3" />
-                移入
-              </div>
-            )}
-            {!data.isDiskSynced && (
-              <button
-                type="button"
-                onClick={() => data.onDelete?.(id)}
-                className="rounded p-1 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500 cursor-pointer"
-                title="移除外部引用卡片"
-              >
-                <Trash2 className="size-3" />
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function WebLinkNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>) {
-  const rawUrl = (data.url ?? "").trim();
-  const handleOpen = () => {
-    if (!rawUrl) return;
-    const normalized = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-    openUrl(normalized).catch((e) => toast.error(`无法打开链接: ${String(e)}`));
+  const entryObj: FsEntry = {
+    name,
+    path,
+    isDir: false,
+    size: data.size ?? 0,
+    modified: data.modified ?? null,
+    ext,
+    isHidden: false,
   };
 
   return (
     <div
-      className={`group relative w-60 rounded-xl border bg-[var(--bg-surface)] p-3 text-[var(--text-primary)] shadow-sm ${
-        selected ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/30 shadow-md" : "border-[var(--border-subtle)]"
+      onClick={() => {
+        if (placingNote) return;
+        data.onPreviewNode?.(entryObj);
+      }}
+      onDoubleClick={() => path && ipc.fsOpen(path).catch((e) => toast.error(String(e)))}
+      className={`lg-card group relative w-[196px] overflow-hidden text-[var(--text-primary)] transition-all cursor-pointer ${
+        selected ? "ring-2 ring-[var(--accent)]/45 shadow-md" : "hover:shadow-md"
       }`}
     >
-      <Handle type="target" position={Position.Left} className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="source" position={Position.Right} className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="target" position={Position.Top} id="t-top" className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="source" position={Position.Bottom} id="s-bot" className="!size-2.5 !bg-[var(--accent)]" />
+      <Handle type="target" position={Position.Left} />
+      <Handle type="source" position={Position.Right} />
 
-      <div className="mb-2 flex items-center gap-1.5">
-        <div className="flex size-6 shrink-0 items-center justify-center rounded-md bg-sky-500/12 text-sky-600 dark:text-sky-400">
-          <Globe className="size-3.5" />
+      {isImage && (
+        <div className="h-24 w-full overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--bg-muted)]">
+          <FileThumb path={path} ext={ext} className="h-full w-full" iconClassName="size-7" />
         </div>
-        <input
-          value={data.title ?? ""}
-          onChange={(e) => data.onPatch?.(id, { title: e.target.value })}
-          placeholder="链接标题"
-          className="nodrag min-w-0 flex-1 bg-transparent text-xs font-semibold outline-none placeholder:text-[var(--text-muted)]"
-        />
-        <button
-          type="button"
-          onClick={() => data.onDelete?.(id)}
-          className="nodrag opacity-0 group-hover:opacity-100 rounded p-0.5 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500 cursor-pointer"
-          title="删除链接卡片"
-        >
-          <Trash2 className="size-3" />
-        </button>
+      )}
+
+      <div className="flex items-center gap-2 px-2.5 py-2">
+        {!isImage && (
+          <FileThumb path={path} ext={ext} className="size-6 shrink-0" iconClassName="size-5" />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1">
+            <span className="truncate text-[12px] font-medium" title={path}>
+              {name}
+            </span>
+            {data.pinned && (
+              <Pin className="size-2.5 shrink-0 text-amber-500" aria-label="已置顶" />
+            )}
+            {recent && (
+              <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" title="48 小时内改动" />
+            )}
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[10px] tabular-nums text-[var(--text-muted)]">
+            <span>{data.size ? formatBytes(data.size) : "-"}</span>
+            {data.modified && <span className="truncate">{formatCompactTime(data.modified)}</span>}
+          </div>
+          {data.nodeNote && (
+            <div
+              className="mt-1 truncate rounded bg-[var(--bg-muted)]/75 px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
+              title={data.nodeNote}
+            >
+              {data.nodeNote}
+            </div>
+          )}
+        </div>
       </div>
 
-      <input
-        value={data.url ?? ""}
-        onChange={(e) => data.onPatch?.(id, { url: e.target.value })}
-        placeholder="https://example.com"
-        className="nodrag mb-1.5 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] font-mono outline-none focus:border-[var(--accent)]"
-      />
-      <textarea
-        rows={2}
-        value={data.text ?? ""}
-        onChange={(e) => data.onPatch?.(id, { text: e.target.value })}
-        placeholder="简短备注（可选）…"
-        className="nodrag w-full resize-none bg-transparent text-[11px] outline-none placeholder:text-[var(--text-muted)]"
-      />
-      <div className="nodrag mt-1.5 flex justify-end border-t border-[var(--border-subtle)] pt-1.5">
+      {/* Subtle hover drag & actions */}
+      <div className="nodrag absolute top-1.5 right-1.5 hidden items-center gap-0.5 rounded-full bg-[var(--glass-surface-strong)]/95 px-1 py-0.5 shadow-sm backdrop-blur-md group-hover:flex group-focus-within:flex">
         <button
           type="button"
-          disabled={!rawUrl}
-          onClick={handleOpen}
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-sky-600 hover:bg-sky-500/10 disabled:opacity-40 cursor-pointer dark:text-sky-400"
+          onClick={(e) => {
+            e.stopPropagation();
+            data.onPreviewNode?.(entryObj);
+          }}
+          className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer"
+          title="预览"
         >
-          <ExternalLink className="size-3" />
-          打开网页
+          <Eye className="size-3" />
         </button>
+        {data.isDiskSynced && path && (
+          <span
+            draggable
+            onDragStart={(e) => {
+              e.stopPropagation();
+              e.dataTransfer.setData(DND_MIME, path);
+              e.dataTransfer.effectAllowed = "move";
+            }}
+            className="cursor-grab rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] active:cursor-grabbing"
+            title="拖动移入任意文件夹卡片"
+          >
+            <GripHorizontal className="size-3" />
+          </span>
+        )}
+        {!data.isDiskSynced && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              data.onDelete?.(id);
+            }}
+            className="rounded p-0.5 text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
+            title="删除"
+          >
+            <Trash2 className="size-3" />
+          </button>
+        )}
       </div>
     </div>
   );
@@ -560,79 +755,52 @@ function NoteCardNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>) {
   return (
     <div
       style={{ backgroundColor: bg }}
-      className={`group relative w-52 rounded-xl border p-2.5 text-[#37352f] shadow-sm transition-shadow ${
-        selected ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/30 shadow-md" : "border-black/10"
+      className={`group relative w-52 rounded-2xl border border-black/8 p-3 text-[#2d3139] shadow-[0_6px_20px_-8px_rgba(15,23,42,0.16),inset_0_1px_0_rgba(255,255,255,0.7)] backdrop-blur-md ${
+        selected ? "ring-2 ring-[var(--accent)]/45" : ""
       }`}
     >
-      <Handle type="target" position={Position.Left} className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="source" position={Position.Right} className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="target" position={Position.Top} id="t-top" className="!size-2.5 !bg-[var(--accent)]" />
-      <Handle type="source" position={Position.Bottom} id="s-bot" className="!size-2.5 !bg-[var(--accent)]" />
+      <Handle type="target" position={Position.Left} />
+      <Handle type="source" position={Position.Right} />
 
       <div className="mb-1 flex items-center justify-between gap-1">
         <input
           value={data.title ?? ""}
           onChange={(e) => data.onPatch?.(id, { title: e.target.value })}
           placeholder="便签标题"
-          className="nodrag min-w-0 flex-1 bg-transparent text-xs font-semibold outline-none placeholder:text-black/35"
+          className="nodrag min-w-0 flex-1 bg-transparent text-xs font-semibold outline-none placeholder:text-black/55"
         />
         <button
           type="button"
-          onClick={() => data.onDelete?.(id)}
-          className="nodrag opacity-0 group-hover:opacity-100 rounded p-0.5 text-black/45 hover:bg-black/10 hover:text-red-600 cursor-pointer"
           title="删除便签"
+          aria-label="删除便签"
+          onClick={() => data.onDelete?.(id)}
+          className="nodrag opacity-0 group-hover:opacity-100 focus-visible:opacity-100 rounded p-0.5 text-black/55 hover:text-red-600 cursor-pointer"
         >
           <Trash2 className="size-3" />
         </button>
       </div>
       <textarea
         rows={3}
+        autoFocus={!!data.autoFocus}
         value={data.text ?? ""}
         onChange={(e) => data.onPatch?.(id, { text: e.target.value })}
-        placeholder="输入备注内容…"
-        className="nodrag w-full resize-none bg-transparent text-[11.5px] leading-relaxed outline-none placeholder:text-black/35"
+        placeholder="写下想法或备注…"
+        className="nodrag nowheel w-full resize-none bg-transparent text-[11.5px] leading-relaxed outline-none placeholder:text-black/55"
       />
-      <div className="mt-1 flex items-center gap-1">
-        {NOTE_COLORS.map((c) => (
-          <button
-            key={c}
-            type="button"
-            onClick={() => data.onPatch?.(id, { color: c })}
-            style={{ backgroundColor: c }}
-            className={`nodrag size-3 rounded-full border cursor-pointer ${
-              bg === c ? "border-black/60 scale-110" : "border-black/15"
-            }`}
-            title="切换颜色"
-          />
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function TopicGroupNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>) {
-  return (
-    <div
-      className={`group relative h-full w-full rounded-2xl border-2 border-dashed bg-[var(--accent-soft)]/20 p-3 ${
-        selected ? "border-[var(--accent)]" : "border-[var(--border-strong)]"
-      }`}
-    >
-      <NodeResizer isVisible={selected} minWidth={220} minHeight={140} />
-      <div className="flex items-center justify-between gap-2">
-        <input
-          value={data.title ?? ""}
-          onChange={(e) => data.onPatch?.(id, { title: e.target.value })}
-          placeholder="主题分组名称"
-          className="nodrag rounded bg-[var(--bg-surface)]/85 px-2 py-0.5 text-xs font-semibold text-[var(--text-primary)] outline-none"
-        />
-        <button
-          type="button"
-          onClick={() => data.onDelete?.(id)}
-          className="nodrag opacity-0 group-hover:opacity-100 rounded p-1 text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500 cursor-pointer"
-          title="删除分组"
-        >
-          <Trash2 className="size-3" />
-        </button>
+      <div className="mt-1 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1">
+          {NOTE_COLORS.map((c) => (
+            <button
+              key={c}
+              type="button"
+              aria-label="切换便签颜色"
+              onClick={() => data.onPatch?.(id, { color: c })}
+              style={{ backgroundColor: c }}
+              className="nodrag size-3 rounded-full border border-black/15 cursor-pointer"
+            />
+          ))}
+        </div>
+        <span className="text-[9.5px] text-black/60">仅 Deskflow 展示</span>
       </div>
     </div>
   );
@@ -647,16 +815,28 @@ function EditableEdge({
   sourcePosition,
   targetPosition,
   data,
-  markerEnd,
 }: EdgeProps<Edge<CanvasEdgeData>>) {
-  const [edgePath, labelX, labelY] = getBezierPath({
-    sourceX,
-    sourceY,
-    sourcePosition,
-    targetX,
-    targetY,
-    targetPosition,
-  });
+  const edgeStyle = useUiStore((s) => s.canvasEdgeStyle);
+  const [edgePath, labelX, labelY] =
+    edgeStyle === "step"
+      ? getSmoothStepPath({
+          sourceX,
+          sourceY,
+          sourcePosition,
+          targetX,
+          targetY,
+          targetPosition,
+          borderRadius: 4,
+          offset: 24,
+        })
+      : getBezierPath({
+          sourceX,
+          sourceY,
+          sourcePosition,
+          targetX,
+          targetY,
+          targetPosition,
+        });
   const [editing, setEditing] = useState(false);
   const [val, setVal] = useState(String(data?.label ?? ""));
 
@@ -671,182 +851,453 @@ function EditableEdge({
 
   return (
     <>
-      <BaseEdge id={id} path={edgePath} markerEnd={markerEnd} />
-      <EdgeLabelRenderer>
-        <div
-          style={{
-            position: "absolute",
-            transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
-            pointerEvents: "all",
-          }}
-          className="nodrag nopan"
-          onDoubleClick={(e) => {
-            e.stopPropagation();
-            setEditing(true);
-          }}
-        >
-          {editing ? (
-            <input
-              autoFocus
-              value={val}
-              onChange={(e) => setVal(e.target.value)}
-              onBlur={commit}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") commit();
-                if (e.key === "Escape") setEditing(false);
-              }}
-              className="w-28 rounded border border-[var(--accent)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-center text-[11px] shadow outline-none"
-            />
-          ) : data?.label ? (
-            <div className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] shadow-xs cursor-text">
-              {data.label}
-            </div>
-          ) : (
-            <div
-              title="双击添加连线标签"
-              className="size-3 rounded-full bg-transparent hover:bg-[var(--accent)]/30 cursor-text"
-            />
-          )}
-        </div>
-      </EdgeLabelRenderer>
+      <BaseEdge id={id} path={edgePath} />
+      {data?.onRename && (
+        <EdgeLabelRenderer>
+          <div
+            style={{
+              position: "absolute",
+              transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
+              pointerEvents: "all",
+            }}
+            className="nodrag nopan"
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              setEditing(true);
+            }}
+          >
+            {editing ? (
+              <input
+                autoFocus
+                value={val}
+                onChange={(e) => setVal(e.target.value)}
+                onBlur={commit}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") commit();
+                  if (e.key === "Escape") setEditing(false);
+                }}
+                className="w-24 rounded-full border border-[var(--accent)] bg-[var(--glass-surface-strong)] px-2 py-0.5 text-center text-[10.5px] shadow outline-none"
+              />
+            ) : data?.label ? (
+              <div className="rounded-full border border-[var(--border-subtle)] bg-[var(--glass-surface-strong)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] shadow-xs cursor-text">
+                {data.label}
+              </div>
+            ) : (
+              <div
+                title="双击添加连线标签"
+                className="size-5 rounded-full bg-transparent transition-colors hover:bg-[var(--accent)]/15 cursor-pointer"
+              />
+            )}
+          </div>
+        </EdgeLabelRenderer>
+      )}
     </>
   );
 }
 
 const NODE_TYPES: NodeTypes = {
-  folder: FolderCardNode as unknown as NodeTypes[string],
-  file: FileCardNode as unknown as NodeTypes[string],
-  link: WebLinkNode as unknown as NodeTypes[string],
+  root: ProjectRootNode as unknown as NodeTypes[string],
+  projectInfo: ProjectInfoNode as unknown as NodeTypes[string],
+  bindPrompt: BindPromptNode as unknown as NodeTypes[string],
+  folder: FolderTreeNode as unknown as NodeTypes[string],
+  file: FileTreeNode as unknown as NodeTypes[string],
   note: NoteCardNode as unknown as NodeTypes[string],
-  group: TopicGroupNode as unknown as NodeTypes[string],
 };
 
 const EDGE_TYPES: EdgeTypes = {
-  editable: EditableEdge as unknown as EdgeTypes[string],
+  mind: EditableEdge as unknown as EdgeTypes[string],
 };
 
-function computeAutoLayout(nodes: Node<CanvasNodeData>[]): Node<CanvasNodeData>[] {
-  const groups = nodes.filter((n) => n.type === "group");
-  const folders = nodes.filter((n) => n.type === "folder");
-  const files = nodes.filter((n) => n.type === "file");
-  const manuals = nodes.filter(
-    (n) => n.type !== "group" && n.type !== "folder" && n.type !== "file"
-  );
+/* ---------- Mind-Map Auto Tree Layout ---------- */
 
-  const posMap = new Map<string, { x: number; y: number }>();
+type TreeItem = {
+  id: string;
+  height: number;
+  node: Node<CanvasNodeData>;
+  children: TreeItem[];
+};
 
-  // 3-column folder grid
-  let cursorY = 88;
-  folders.forEach((f, idx) => {
-    const col = idx % 3;
-    const row = Math.floor(idx / 3);
-    posMap.set(f.id, { x: 40 + col * 316, y: cursorY + row * 310 });
-  });
-  if (folders.length > 0) {
-    cursorY += Math.ceil(folders.length / 3) * 310 + 24;
-  }
+const GAP_X = 92;
+const GAP_Y = 22;
 
-  // 4-column file grid
-  files.forEach((f, idx) => {
-    const col = idx % 4;
-    const row = Math.floor(idx / 4);
-    posMap.set(f.id, { x: 40 + col * 238, y: cursorY + row * 225 });
-  });
-  if (files.length > 0) {
-    cursorY += Math.ceil(files.length / 4) * 225 + 24;
-  }
-
-  // Manual notes / links row
-  manuals.forEach((m, idx) => {
-    const col = idx % 4;
-    const row = Math.floor(idx / 4);
-    posMap.set(m.id, { x: 40 + col * 256, y: cursorY + row * 190 });
-  });
-
-  // Keep groups where they are
-  for (const g of groups) {
-    posMap.set(g.id, { ...g.position });
-  }
-
-  return nodes.map((n) => {
-    const nextPos = posMap.get(n.id);
-    return nextPos ? { ...n, position: nextPos } : n;
-  });
+function measureSubtree(item: TreeItem): number {
+  if (item.children.length === 0) return item.height;
+  const childrenTotal =
+    item.children.reduce((acc, c) => acc + measureSubtree(c), 0) +
+    GAP_Y * (item.children.length - 1);
+  return Math.max(item.height, childrenTotal);
 }
 
+function assignTreePositions(item: TreeItem, x: number, topY: number, outPos: Map<string, { x: number; y: number }>) {
+  const totalH = measureSubtree(item);
+  outPos.set(item.id, { x, y: topY + totalH / 2 - item.height / 2 });
+  if (item.children.length === 0) return;
+
+  const nodeW = item.node.type === "root" ? 228 : item.node.type === "folder" ? 240 : 196;
+  const childX = x + nodeW + GAP_X;
+  const childrenSum =
+    item.children.reduce((acc, c) => acc + measureSubtree(c), 0) +
+    GAP_Y * (item.children.length - 1);
+  let curY = topY + (totalH - childrenSum) / 2;
+
+  for (const ch of item.children) {
+    const chSpan = measureSubtree(ch);
+    assignTreePositions(ch, childX, curY, outPos);
+    curY += chSpan + GAP_Y;
+  }
+}
+
+/* ---------- Main Canvas Inner ---------- */
+
 function CanvasInner({
-  projectId,
+  project,
+  projectArchiveCount,
+  projectTodoCount,
   locations,
-  initialRoot,
+  activeRoot,
+  onSelectRoot,
   onBindLocation,
-  onOpenFolderInWorkbench,
+  onApplyStandardTemplate,
+  onOpenFolderInList,
+  onEditProject,
+  onOpenArchives,
+  onOpenTodos,
 }: ProjectCanvasProps) {
-  const { fitView, setCenter, screenToFlowPosition } = useReactFlow();
+  const projectId = project.id;
+  const projectName = project.name;
+  const projectProgress = project.progress;
+  const { fitView, setCenter, setViewport, zoomIn, zoomOut, screenToFlowPosition } = useReactFlow();
   const fsTick = useFileStore((s) => s.fsTick);
+  const showHidden = useFileStore((s) => s.showHidden);
+  const rules = useFileStore((s) => s.rules);
   const bumpFsTick = useFileStore((s) => s.bumpFsTick);
   const isHiddenByRule = useFileStore((s) => s.isHiddenByRule);
+  const setPreviewTarget = useUiStore((s) => s.setPreviewTarget);
+  const platformOs = useUiStore((s) => s.platformOs);
+  const canvasEdgeStyle = useUiStore((s) => s.canvasEdgeStyle);
+  const setCanvasEdgeStyle = useUiStore((s) => s.setCanvasEdgeStyle);
+  const { templates, saveTemplate } = useProjectStore();
+  const createTodo = useTodoStore((s) => s.createTodo);
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<CanvasNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge<CanvasEdgeData>>([]);
   const [loaded, setLoaded] = useState(false);
-  const [syncing, setSyncing] = useState(false);
+  const [viewportReady, setViewportReady] = useState(false);
+  const [outlineOpen, setOutlineOpen] = useState(true);
+  const [showProjectInfo, setShowProjectInfo] = useState(true);
+  const [showMiniMap, setShowMiniMap] = useState(false);
   const [dragOverOs, setDragOverOs] = useState(false);
-
-  const [activeRoot, setActiveRoot] = useState<string>(
-    initialRoot || locations.find((l) => l.isPrimary === 1)?.path || locations[0]?.path || ""
-  );
-  const [currentDir, setCurrentDir] = useState<string>(
-    initialRoot || locations.find((l) => l.isPrimary === 1)?.path || locations[0]?.path || ""
-  );
-
-  // Locate node search
   const [locateQuery, setLocateQuery] = useState("");
   const [locateOpen, setLocateOpen] = useState(false);
+  const [sortMode, setSortMode] = useState<"name" | "time">("name");
 
-  // Inline create modal (folder on disk or file inside a folder)
+  // Context menu & modals
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    kind: "folder" | "file" | "pane";
+    nodeId?: string;
+    entry?: FsEntry;
+    tintIdx?: number;
+    pinned?: boolean;
+    nodeNote?: string;
+    expanded?: boolean;
+  } | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<ArchiveTarget | null>(null);
+  const [moveTarget, setMoveTarget] = useState<MoveTargetItem | null>(null);
+  const [placingNote, setPlacingNote] = useState(false);
+  const [ctrlDropTargetId, setCtrlDropTargetId] = useState<string | null>(null);
+  const [ctrlDragLabel, setCtrlDragLabel] = useState<string | null>(null);
+  const [renameModal, setRenameModal] = useState<{ path: string; currentName: string } | null>(null);
+  const [renameVal, setRenameVal] = useState("");
+  const [noteModal, setNoteModal] = useState<{ nodeId: string; title: string; value: string } | null>(null);
+  const [noteVal, setNoteVal] = useState("");
+
+  // Expanded folders state (persisted per session)
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
+  const [outlineEntries, setOutlineEntries] = useState<FsEntry[]>([]);
+  const [dirChildrenMap, setDirChildrenMap] = useState<Map<string, FsEntry[]>>(new Map());
+
   const [diskPrompt, setDiskPrompt] = useState<{
     kind: "mkdir" | "mkfile";
     parentDir: string;
     title: string;
   } | null>(null);
   const [diskPromptVal, setDiskPromptVal] = useState("");
+  const [relayoutTick, setRelayoutTick] = useState(0);
 
+  const containerRef = useRef<HTMLDivElement>(null);
+  const prevWidthRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const inFlightSaveRef = useRef<Promise<void> | null>(null);
   const hydratingRef = useRef(true);
-  const fitDoneForDirRef = useRef<string>("");
-  const savedMetaRef = useRef<Map<string, SavedNodeMeta>>(new Map());
+  const didInitialFitRef = useRef("");
+  const nodesRef = useRef<Node<CanvasNodeData>[]>([]);
+  const edgesRef = useRef<Edge<CanvasEdgeData>[]>([]);
+  const savedNodesMapRef = useRef<Map<string, SaveCanvasNodeInput>>(new Map());
+  const savedEdgesMapRef = useRef<Map<string, SaveCanvasEdgeInput>>(new Map());
+  const ctrlHeldRef = useRef(false);
+  const ctrlDropTargetIdRef = useRef<string | null>(null);
+  const dragMoveRef = useRef<{
+    nodeId: string;
+    srcPath: string;
+    srcName: string;
+    isDir: boolean;
+    origPos: { x: number; y: number };
+  } | null>(null);
+  const addNoteBesideNodeByIdRef = useRef<(nodeId: string) => void>(() => {});
+  const forceRelayoutNextRef = useRef(false);
+  const lastSaveErrorAtRef = useRef(0);
+  const expandSubtreeGenRef = useRef(0);
+  const loadedRef = useRef(false);
+  const projectRef = useRef(project);
+  const projectArchiveCountRef = useRef(projectArchiveCount);
+  const projectTodoCountRef = useRef(projectTodoCount);
+  const locationCountRef = useRef(locations.length);
+  const showProjectInfoRef = useRef(showProjectInfo);
+  const pendingJumpNodeIdRef = useRef<string | null>(null);
+  const rafReadyRef = useRef<number | null>(null);
+  const revealFallbackRef = useRef<number | null>(null);
+  const hydrateTimerRef = useRef<number | null>(null);
+  const hydrateGenRef = useRef(0);
+  const outlineOpenRef = useRef(outlineOpen);
+  outlineOpenRef.current = outlineOpen;
+  projectRef.current = project;
+  projectArchiveCountRef.current = projectArchiveCount;
+  projectTodoCountRef.current = projectTodoCount;
+  locationCountRef.current = locations.length;
+  showProjectInfoRef.current = showProjectInfo;
+  const onBindLocationRef = useRef(onBindLocation);
+  const onOpenFolderInListRef = useRef(onOpenFolderInList);
+  const onEditProjectRef = useRef(onEditProject);
+  const onOpenArchivesRef = useRef(onOpenArchives);
+  const onOpenTodosRef = useRef(onOpenTodos);
+  onBindLocationRef.current = onBindLocation;
+  onOpenFolderInListRef.current = onOpenFolderInList;
+  onEditProjectRef.current = onEditProject;
+  onOpenArchivesRef.current = onOpenArchives;
+  onOpenTodosRef.current = onOpenTodos;
+  nodesRef.current = nodes;
+  edgesRef.current = edges;
+  loadedRef.current = loaded;
 
-  // Sync activeRoot when project or locations change
-  useEffect(() => {
-    if (locations.length === 0) {
-      setActiveRoot("");
-      setCurrentDir("");
-      return;
+  const requestRelayout = useCallback(() => {
+    forceRelayoutNextRef.current = true;
+    setRelayoutTick((t) => t + 1);
+  }, []);
+
+  const persistCanvasNow = useCallback(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
     }
-    const valid = locations.some((l) => l.path === activeRoot);
-    if (!valid) {
-      const next =
-        (initialRoot && locations.some((l) => l.path === initialRoot) ? initialRoot : null) ||
-        locations.find((l) => l.isPrimary === 1)?.path ||
-        locations[0].path;
-      setActiveRoot(next);
-      setCurrentDir(next);
+    if (!loadedRef.current || hydratingRef.current) return;
+    // Start from cached DB metadata so collapsing folders or switching roots never wipes saved fields
+    const merged = new Map<string, SaveCanvasNodeInput>(savedNodesMapRef.current);
+    const liveManualIds = new Set<string>();
+    for (const n of nodesRef.current) {
+      if (n.type === "root" || n.type === "bindPrompt" || n.type === "projectInfo") continue;
+      if (n.id.startsWith("dir:")) {
+        merged.set(n.id, {
+          id: n.id,
+          kind: "folder",
+          x: n.position.x,
+          y: n.position.y,
+          dataJson: JSON.stringify({
+            tintIdx: n.data.tintIdx,
+            pinned: !!n.data.pinned,
+            nodeNote: n.data.nodeNote || "",
+          }),
+          zIndex: 2,
+        });
+      } else if (n.id.startsWith("file:")) {
+        if (n.data.pinned || n.data.nodeNote) {
+          merged.set(n.id, {
+            id: n.id,
+            kind: "file",
+            x: n.position.x,
+            y: n.position.y,
+            dataJson: JSON.stringify({
+              pinned: !!n.data.pinned,
+              nodeNote: n.data.nodeNote || "",
+            }),
+            zIndex: 2,
+          });
+        } else {
+          merged.delete(n.id);
+        }
+      } else if (!n.data.isDiskSynced) {
+        liveManualIds.add(n.id);
+        merged.set(n.id, {
+          id: n.id,
+          kind: n.type ?? "note",
+          x: n.position.x,
+          y: n.position.y,
+          dataJson: JSON.stringify({
+            title: n.data.title,
+            text: n.data.text,
+            color: n.data.color,
+          }),
+          zIndex: 3,
+        });
+      }
     }
-  }, [projectId, locations, initialRoot, activeRoot]);
+    // Prune deleted manual note cards while keeping hidden disk metadata intact
+    const deletedManualIds = new Set<string>();
+    for (const [key] of merged) {
+      if (!key.startsWith("dir:") && !key.startsWith("file:") && !liveManualIds.has(key)) {
+        deletedManualIds.add(key);
+        merged.delete(key);
+      }
+    }
+    savedNodesMapRef.current = merged;
+    const saveNodes = Array.from(merged.values());
+
+    // Preserve edges attached to collapsed folders/files while pruning edges for deleted manual notes
+    const mergedEdges = new Map<string, SaveCanvasEdgeInput>(savedEdgesMapRef.current);
+    for (const e of edgesRef.current) {
+      if (e.id.startsWith("e:")) continue;
+      mergedEdges.set(e.id, {
+        id: e.id,
+        sourceId: e.source,
+        targetId: e.target,
+        label: String(e.data?.label ?? e.label ?? ""),
+        styleJson: JSON.stringify(e.style ?? {}),
+      });
+    }
+    for (const [eid, e] of mergedEdges) {
+      const srcManualDead =
+        !e.sourceId.startsWith("dir:") &&
+        !e.sourceId.startsWith("file:") &&
+        !e.sourceId.startsWith("root:") &&
+        !e.sourceId.startsWith("info:") &&
+        !e.sourceId.startsWith("prompt:") &&
+        (deletedManualIds.has(e.sourceId) || !liveManualIds.has(e.sourceId));
+      const tgtManualDead =
+        !e.targetId.startsWith("dir:") &&
+        !e.targetId.startsWith("file:") &&
+        !e.targetId.startsWith("root:") &&
+        !e.targetId.startsWith("info:") &&
+        !e.targetId.startsWith("prompt:") &&
+        (deletedManualIds.has(e.targetId) || !liveManualIds.has(e.targetId));
+      if (srcManualDead || tgtManualDead) {
+        mergedEdges.delete(eid);
+      }
+    }
+    savedEdgesMapRef.current = mergedEdges;
+    const saveEdges = Array.from(mergedEdges.values());
+    const p = ipc
+      .canvasSave(projectId, saveNodes, saveEdges)
+      .catch((err) => {
+        console.error("canvas_save failed:", err);
+        const now = Date.now();
+        if (now - lastSaveErrorAtRef.current > 10_000) {
+          lastSaveErrorAtRef.current = now;
+          toast.error(`保存导图状态失败：${String(err)}`);
+        }
+      })
+      .finally(() => {
+        if (inFlightSaveRef.current === p) inFlightSaveRef.current = null;
+      });
+    inFlightSaveRef.current = p;
+    return p;
+  }, [projectId]);
+
+  const flushPendingSave = useCallback(async () => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      await persistCanvasNow();
+    } else if (inFlightSaveRef.current) {
+      await inFlightSaveRef.current;
+    }
+  }, [persistCanvasNow]);
+
+  const stableOpenInList = useCallback((dir: string) => {
+    onOpenFolderInListRef.current(dir);
+  }, []);
+
+  const stableBindLocation = useCallback(() => {
+    onBindLocationRef.current();
+  }, []);
+
+  const stableEditProject = useCallback(() => {
+    onEditProjectRef.current();
+  }, []);
+
+  const stableOpenArchives = useCallback(() => {
+    onOpenArchivesRef.current();
+  }, []);
+
+  const stableOpenTodos = useCallback(() => {
+    onOpenTodosRef.current();
+  }, []);
+
+  const handlePreviewNode = useCallback(
+    (entry: FsEntry) => setPreviewTarget(entry, projectId),
+    [setPreviewTarget, projectId]
+  );
 
   const patchNodeData = useCallback(
     (id: string, patch: Record<string, unknown>) => {
-      setNodes((nds) =>
-        nds.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...patch } } : n))
+      if (id.startsWith("dir:") || id.startsWith("file:")) {
+        const existing = savedNodesMapRef.current.get(id);
+        let prevData: Record<string, unknown> = {};
+        if (existing) {
+          try {
+            prevData = JSON.parse(existing.dataJson);
+          } catch {
+            prevData = {};
+          }
+        }
+        const nextData = { ...prevData, ...patch };
+        if (id.startsWith("file:") && !nextData.pinned && !nextData.nodeNote) {
+          savedNodesMapRef.current.delete(id);
+        } else {
+          savedNodesMapRef.current.set(id, {
+            id,
+            kind: id.startsWith("dir:") ? "folder" : "file",
+            x: existing?.x ?? 0,
+            y: existing?.y ?? 0,
+            dataJson: JSON.stringify(
+              id.startsWith("dir:")
+                ? {
+                    tintIdx: nextData.tintIdx,
+                    pinned: !!nextData.pinned,
+                    nodeNote: typeof nextData.nodeNote === "string" ? nextData.nodeNote : "",
+                  }
+                : {
+                    pinned: !!nextData.pinned,
+                    nodeNote: typeof nextData.nodeNote === "string" ? nextData.nodeNote : "",
+                  }
+            ),
+            zIndex: 2,
+          });
+        }
+      }
+      const nextNodes = nodesRef.current.map((n) =>
+        n.id === id ? { ...n, data: { ...n.data, ...patch } } : n
       );
+      nodesRef.current = nextNodes;
+      setNodes(nextNodes);
     },
     [setNodes]
   );
 
   const deleteNodeById = useCallback(
     (id: string) => {
-      setNodes((nds) => nds.filter((n) => n.id !== id));
-      setEdges((eds) => eds.filter((e) => e.source !== id && e.target !== id));
+      savedNodesMapRef.current.delete(id);
+      for (const [eid, edge] of savedEdgesMapRef.current) {
+        if (edge.sourceId === id || edge.targetId === id) {
+          savedEdgesMapRef.current.delete(eid);
+        }
+      }
+      const nextNodes = nodesRef.current.filter((n) => n.id !== id);
+      const nextEdges = edgesRef.current.filter((e) => e.source !== id && e.target !== id);
+      nodesRef.current = nextNodes;
+      edgesRef.current = nextEdges;
+      setNodes(nextNodes);
+      setEdges(nextEdges);
     },
     [setNodes, setEdges]
   );
@@ -860,39 +1311,236 @@ function CanvasInner({
     [setEdges]
   );
 
+  const handleToggleExpand = useCallback((dirPath: string) => {
+    const key = normalizePath(dirPath);
+    setExpandedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  const moveRoots = useMemo(
+    () => locations.map((l) => ({ path: l.path, label: l.label })),
+    [locations]
+  );
+
+  const handleEdgesChange = useCallback(
+    (changes: Parameters<typeof onEdgesChange>[0]) => {
+      for (const ch of changes) {
+        if (ch.type === "remove" && !ch.id.startsWith("e:")) {
+          savedEdgesMapRef.current.delete(ch.id);
+        }
+      }
+      onEdgesChange(changes);
+    },
+    [onEdgesChange]
+  );
+
+  const resetCtrlDragState = useCallback(
+    (snapBack = false) => {
+      const dragInfo = dragMoveRef.current;
+      dragMoveRef.current = null;
+      ctrlDropTargetIdRef.current = null;
+      setCtrlDropTargetId(null);
+      setCtrlDragLabel(null);
+      if (snapBack && dragInfo) {
+        setNodes((nds) =>
+          nds.map((n) => (n.id === dragInfo.nodeId ? { ...n, position: dragInfo.origPos } : n))
+        );
+      }
+    },
+    [setNodes]
+  );
+
+  const remapDiskNodeMetadata = useCallback(
+    async (isDir: boolean, oldPath: string, newPath: string) => {
+      const oldNorm = normalizePath(oldPath);
+      const newNorm = normalizePath(newPath);
+      if (!oldNorm || !newNorm || oldNorm === newNorm) return;
+
+      const exactOldScoped = scopedDiskId(projectId, isDir, oldPath);
+      const exactOldLegacy = legacyDiskId(isDir, oldPath);
+      const exactNewScoped = scopedDiskId(projectId, isDir, newPath);
+      const scopedDirPrefix = `dir:${projectId}::${oldNorm}/`;
+      const scopedFilePrefix = `file:${projectId}::${oldNorm}/`;
+      const legacyDirPrefix = `dir:${oldNorm}/`;
+      const legacyFilePrefix = `file:${oldNorm}/`;
+
+      const remapId = (id: string): string => {
+        if (id === exactOldScoped || id === exactOldLegacy) return exactNewScoped;
+        if (isDir) {
+          if (id.startsWith(scopedDirPrefix)) {
+            return `dir:${projectId}::${newNorm}/${id.slice(scopedDirPrefix.length)}`;
+          }
+          if (id.startsWith(scopedFilePrefix)) {
+            return `file:${projectId}::${newNorm}/${id.slice(scopedFilePrefix.length)}`;
+          }
+          if (id.startsWith(legacyDirPrefix)) {
+            return `dir:${projectId}::${newNorm}/${id.slice(legacyDirPrefix.length)}`;
+          }
+          if (id.startsWith(legacyFilePrefix)) {
+            return `file:${projectId}::${newNorm}/${id.slice(legacyFilePrefix.length)}`;
+          }
+        }
+        return id;
+      };
+
+      let changed = false;
+      const nextNodesMap = new Map<string, SaveCanvasNodeInput>();
+      for (const [key, val] of savedNodesMapRef.current) {
+        const nextKey = remapId(key);
+        if (nextKey !== key) changed = true;
+        nextNodesMap.set(nextKey, nextKey === key ? val : { ...val, id: nextKey });
+      }
+
+      const nextEdgesMap = new Map<string, SaveCanvasEdgeInput>();
+      for (const [eid, edge] of savedEdgesMapRef.current) {
+        const nextSrc = remapId(edge.sourceId);
+        const nextTgt = remapId(edge.targetId);
+        if (nextSrc !== edge.sourceId || nextTgt !== edge.targetId) changed = true;
+        nextEdgesMap.set(
+          eid,
+          nextSrc === edge.sourceId && nextTgt === edge.targetId
+            ? edge
+            : { ...edge, sourceId: nextSrc, targetId: nextTgt }
+        );
+      }
+
+      if (!changed) return;
+      savedNodesMapRef.current = nextNodesMap;
+      savedEdgesMapRef.current = nextEdgesMap;
+      const nextLiveNodes = nodesRef.current.map((n) => {
+        const nextId = remapId(n.id);
+        return nextId === n.id ? n : { ...n, id: nextId };
+      });
+      const nextLiveEdges = edgesRef.current.map((e) => {
+        const nextSrc = remapId(e.source);
+        const nextTgt = remapId(e.target);
+        return nextSrc === e.source && nextTgt === e.target
+          ? e
+          : { ...e, source: nextSrc, target: nextTgt };
+      });
+      nodesRef.current = nextLiveNodes;
+      edgesRef.current = nextLiveEdges;
+
+      if (isDir) {
+        setExpandedDirs((prev) => {
+          let expChanged = false;
+          const next = new Set<string>();
+          for (const d of prev) {
+            if (d === oldNorm) {
+              next.add(newNorm);
+              expChanged = true;
+            } else if (d.startsWith(`${oldNorm}/`)) {
+              next.add(`${newNorm}/${d.slice(oldNorm.length + 1)}`);
+              expChanged = true;
+            } else {
+              next.add(d);
+            }
+          }
+          return expChanged ? next : prev;
+        });
+      }
+
+      await persistCanvasNow();
+    },
+    [projectId, persistCanvasNow]
+  );
+
   const handleDropFileToFolder = useCallback(
     async (srcPath: string, targetDir: string) => {
-      const srcParent = srcPath.replace(/[\\/][^\\/]+$/, "");
+      const srcParent = dirname(srcPath);
       if (normalizePath(srcParent) === normalizePath(targetDir)) return;
       try {
-        await ipc.fsMove([srcPath], targetDir);
+        const moved = await ipc.fsMove([srcPath], targetDir);
+        if (moved[0]) {
+          const srcNode = nodesRef.current.find(
+            (n) => n.data.filePath && normalizePath(n.data.filePath) === normalizePath(srcPath)
+          );
+          await remapDiskNodeMetadata(srcNode?.type === "folder", srcPath, moved[0]);
+        }
         toast.success(`已将「${basename(srcPath)}」移入「${basename(targetDir)}」`);
         bumpFsTick();
       } catch (e) {
         toast.error(`移动失败: ${String(e)}`);
       }
     },
-    [bumpFsTick]
+    [remapDiskNodeMetadata, bumpFsTick]
   );
-
-  const handleDrillDir = useCallback((dirPath: string) => {
-    setCurrentDir(dirPath);
-  }, []);
 
   const handleCreateFileInDir = useCallback((dirPath: string) => {
     setDiskPromptVal("新建笔记.md");
     setDiskPrompt({ kind: "mkfile", parentDir: dirPath, title: `在「${basename(dirPath)}」新建文件` });
   }, []);
 
-  const syncCanvasFromDisk = useCallback(
-    async (isCancelled: () => boolean) => {
-      hydratingRef.current = true;
-      setSyncing(true);
+  const handleArchiveEntry = useCallback(
+    (entry: FsEntry) => {
+      setArchiveTarget({
+        projectId,
+        projectName,
+        sourcePath: entry.path,
+        sourceName: entry.name,
+        isDir: entry.isDir,
+      });
+    },
+    [projectId, projectName]
+  );
+
+  const handleDeleteEntry = useCallback(
+    async (entry: FsEntry) => {
+      if (!window.confirm(`确认将「${entry.name}」移入系统回收站吗？`)) return;
       try {
-        const snap = await ipc.canvasLoad(projectId);
+        await ipc.fsTrash([entry.path], false);
+        toast.success("已移入系统回收站");
+        bumpFsTick();
+      } catch (e) {
+        toast.error(String(e));
+      }
+    },
+    [bumpFsTick]
+  );
+
+  // Build live Mind-Map tree whenever project / root / expandedDirs / fsTick change
+  const buildMindMap = useCallback(
+    async (isCancelled: () => boolean, forceRelayout = false) => {
+      void showHidden;
+      void rules;
+      const myHydrateGen = ++hydrateGenRef.current;
+      if (hydrateTimerRef.current !== null) {
+        window.clearTimeout(hydrateTimerRef.current);
+        hydrateTimerRef.current = null;
+      }
+      resetCtrlDragState(false);
+      await flushPendingSave();
+      if (isCancelled()) return;
+      const fitKey = `${projectId}::${activeRoot}`;
+      if (didInitialFitRef.current !== fitKey) {
+        setViewportReady(false);
+      }
+      hydratingRef.current = true;
+      try {
+        const listDirSafe = async (dir: string): Promise<FsEntry[]> => {
+          const raw = await ipc.fsListDir(dir, true).catch(() => [] as FsEntry[]);
+          const filtered = raw.filter((e) => !isHiddenByRule(e.name, e.ext, e.isHidden));
+          if (sortMode === "time") {
+            return [...filtered].sort((a, b) => (b.modified ?? 0) - (a.modified ?? 0));
+          }
+          return [...filtered].sort((a, b) => {
+            if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+            return a.name.localeCompare(b.name, "zh-Hans-CN");
+          });
+        };
+
+        const [snap, rootEntries] = await Promise.all([
+          ipc.canvasLoad(projectId),
+          activeRoot ? listDirSafe(activeRoot) : Promise.resolve([] as FsEntry[]),
+        ]);
         if (isCancelled()) return;
 
         const savedMap = new Map<string, SavedNodeMeta>();
+        const nextSavedNodes = new Map<string, SaveCanvasNodeInput>();
         for (const n of snap.nodes) {
           let parsed: Record<string, unknown> = {};
           try {
@@ -908,191 +1556,808 @@ function CanvasInner({
             width: n.width,
             height: n.height,
             data: parsed,
-            parentGroupId: n.parentGroupId,
             zIndex: n.zIndex,
           });
+          if (!n.id.startsWith("root:") && !n.id.startsWith("info:") && !n.id.startsWith("prompt:")) {
+            nextSavedNodes.set(n.id, {
+              id: n.id,
+              kind: n.kind,
+              x: n.x,
+              y: n.y,
+              width: n.width ?? undefined,
+              height: n.height ?? undefined,
+              dataJson: n.dataJson,
+              parentGroupId: n.parentGroupId ?? undefined,
+              zIndex: n.zIndex,
+            });
+          }
         }
-        savedMetaRef.current = savedMap;
+        savedNodesMapRef.current = nextSavedNodes;
 
-        const commonCallbacks = {
+        const nextSavedEdges = new Map<string, SaveCanvasEdgeInput>();
+        for (const e of snap.edges) {
+          if (!e.id.startsWith("e:")) {
+            nextSavedEdges.set(e.id, {
+              id: e.id,
+              sourceId: e.sourceId,
+              targetId: e.targetId,
+              label: e.label,
+              styleJson: e.styleJson || "{}",
+            });
+          }
+        }
+        savedEdgesMapRef.current = nextSavedEdges;
+
+        const common = {
           projectId,
           onPatch: patchNodeData,
           onDelete: deleteNodeById,
-          onDrillDir: handleDrillDir,
+          onToggleExpand: handleToggleExpand,
           onCreateFileInDir: handleCreateFileInDir,
-          onOpenInWorkbench: onOpenFolderInWorkbench,
+          onOpenInList: stableOpenInList,
+          onArchiveEntry: handleArchiveEntry,
+          onDeleteEntry: handleDeleteEntry,
+          onAddNoteBesideNode: (nid: string) => addNoteBesideNodeByIdRef.current(nid),
           onDropFileToFolder: handleDropFileToFolder,
+          onBindLocation: stableBindLocation,
+          onPreviewNode: handlePreviewNode,
+          onEditProject: stableEditProject,
+          onOpenArchives: stableOpenArchives,
+          onOpenTodos: stableOpenTodos,
         };
 
-        const diskNodes: Node<CanvasNodeData>[] = [];
-        const presentDiskIds = new Set<string>();
+        const rootId = "root:project";
+        const rootNode: Node<CanvasNodeData> = {
+          id: rootId,
+          type: "root",
+          deletable: false,
+          position: { x: 0, y: 0 },
+          data: {
+            title: projectRef.current.name,
+            progress: projectRef.current.progress,
+            childCount: 0,
+            isDiskSynced: true,
+            ...common,
+          },
+        };
 
-        if (currentDir) {
-          const topRaw = await ipc.fsListDir(currentDir, true).catch(() => [] as FsEntry[]);
-          if (isCancelled()) return;
-          const visible = topRaw.filter((e) => !isHiddenByRule(e.name, e.ext, e.isHidden));
-          const dirs = visible.filter((e) => e.isDir).slice(0, 40);
-          const files = visible.filter((e) => !e.isDir).slice(0, 60);
+        const collectedNodes: Node<CanvasNodeData>[] = [];
+        const collectedEdges: Edge<CanvasEdgeData>[] = [];
+        const nextDirMap = new Map<string, FsEntry[]>();
+        const legacyRemap = new Map<string, string>();
+        const estHeightMap = new Map<string, number>();
 
-          const dirChildrenResults = await Promise.all(
-            dirs.map(async (d) => {
-              const raw = await ipc.fsListDir(d.path, true).catch(() => [] as FsEntry[]);
-              return {
-                dir: d,
-                children: raw.filter((c) => !isHiddenByRule(c.name, c.ext, c.isHidden)),
-              };
-            })
-          );
-          if (isCancelled()) return;
+        const rootTree: TreeItem = {
+          id: rootId,
+          height: 92,
+          node: rootNode,
+          children: [],
+        };
+        estHeightMap.set(rootId, 92);
 
-          // Build folder nodes
-          dirChildrenResults.forEach(({ dir, children }, idx) => {
-            const id = `dir:${normalizePath(dir.path)}`;
-            presentDiskIds.add(id);
-            const saved = savedMap.get(id);
-            const col = idx % 3;
-            const row = Math.floor(idx / 3);
-            const defaultColor = FOLDER_COLORS[idx % FOLDER_COLORS.length];
-            diskNodes.push({
-              id,
-              type: "folder",
-              position: saved ? { x: saved.x, y: saved.y } : { x: 40 + col * 316, y: 88 + row * 310 },
-              zIndex: saved?.zIndex ?? 2,
-              data: {
-                title: dir.name,
-                filePath: dir.path,
-                modified: dir.modified,
-                color: String(saved?.data.color ?? defaultColor),
-                collapsed: Boolean(saved?.data.collapsed ?? false),
-                children,
-                isDiskSynced: true,
-                ...commonCallbacks,
-              },
-            });
+        if (!activeRoot) {
+          const bindId = "prompt:bind";
+          const bindNode: Node<CanvasNodeData> = {
+            id: bindId,
+            type: "bindPrompt",
+            deletable: false,
+            position: { x: 0, y: 0 },
+            data: { isDiskSynced: true, ...common },
+          };
+          rootTree.children.push({ id: bindId, height: 112, node: bindNode, children: [] });
+          estHeightMap.set(bindId, 112);
+          collectedNodes.push(bindNode);
+          collectedEdges.push({
+            id: `e:${rootId}->${bindId}`,
+            source: rootId,
+            sourceHandle: "r",
+            target: bindId,
+            type: "mind",
           });
+          setOutlineEntries([]);
+        } else {
+          const buildChildren = async (
+            parentId: string,
+            dirPath: string,
+            depth: number,
+            ancestors: Set<string>,
+            preloaded?: FsEntry[]
+          ): Promise<{
+            items: TreeItem[];
+            nodes: Node<CanvasNodeData>[];
+            edges: Edge<CanvasEdgeData>[];
+          }> => {
+            if (depth > MAX_MANUAL_DEPTH) return { items: [], nodes: [], edges: [] };
+            const normDir = normalizePath(dirPath);
+            if (ancestors.has(normDir)) return { items: [], nodes: [], edges: [] };
+            const nextAncestors = new Set(ancestors);
+            nextAncestors.add(normDir);
 
-          const filesStartY = dirs.length > 0 ? 88 + Math.ceil(dirs.length / 3) * 310 + 24 : 88;
-          files.forEach((f, idx) => {
-            const id = `file:${normalizePath(f.path)}`;
-            presentDiskIds.add(id);
-            const saved = savedMap.get(id);
-            const col = idx % 4;
-            const row = Math.floor(idx / 4);
-            diskNodes.push({
-              id,
-              type: "file",
-              position: saved ? { x: saved.x, y: saved.y } : { x: 40 + col * 238, y: filesStartY + row * 225 },
-              zIndex: saved?.zIndex ?? 2,
-              data: {
-                title: f.name,
-                filePath: f.path,
-                ext: f.ext,
-                size: f.size,
-                modified: f.modified,
-                isDiskSynced: true,
-                ...commonCallbacks,
-              },
+            const rawItems = (preloaded ?? (await listDirSafe(dirPath))).slice(0, PER_FOLDER_LIMIT);
+            // Always float pinned items to the top while preserving selected name/time order
+            const items = [...rawItems].sort((a, b) => {
+              const sa = savedMap.get(scopedDiskId(projectId, a.isDir, a.path)) ?? savedMap.get(legacyDiskId(a.isDir, a.path));
+              const sb = savedMap.get(scopedDiskId(projectId, b.isDir, b.path)) ?? savedMap.get(legacyDiskId(b.isDir, b.path));
+              const pa = sa?.data.pinned === true ? 1 : 0;
+              const pb = sb?.data.pinned === true ? 1 : 0;
+              return pb - pa;
             });
-          });
+            nextDirMap.set(normDir, items);
+            if (depth === 0 && !isCancelled()) setOutlineEntries(items);
+
+            // Fetch all sibling subdirectories in parallel (bounded concurrency)
+            const dirEntries = items.filter((e) => e.isDir);
+            const subItemsMap = new Map<string, FsEntry[]>();
+            let cursor = 0;
+            const workers = Array.from({ length: Math.min(6, dirEntries.length) }, async () => {
+              while (!isCancelled() && cursor < dirEntries.length) {
+                const entry = dirEntries[cursor++];
+                const normSub = normalizePath(entry.path);
+                const subItems = (await listDirSafe(entry.path)).slice(0, PER_FOLDER_LIMIT);
+                if (isCancelled()) return;
+                subItemsMap.set(normSub, subItems);
+                nextDirMap.set(normSub, subItems);
+              }
+            });
+            await Promise.all(workers);
+            if (isCancelled()) return { items: [], nodes: [], edges: [] };
+
+            // Recurse into all expanded sibling subdirectories in parallel
+            const expandedResults = new Map<
+              string,
+              { items: TreeItem[]; nodes: Node<CanvasNodeData>[]; edges: Edge<CanvasEdgeData>[] }
+            >();
+            await Promise.all(
+              dirEntries
+                .filter((e) => expandedDirs.has(normalizePath(e.path)))
+                .map(async (entry) => {
+                  const normSub = normalizePath(entry.path);
+                  const nid = scopedDiskId(projectId, true, entry.path);
+                  const childRes = await buildChildren(
+                    nid,
+                    entry.path,
+                    depth + 1,
+                    nextAncestors,
+                    subItemsMap.get(normSub) ?? []
+                  );
+                  expandedResults.set(normSub, childRes);
+                })
+            );
+            if (isCancelled()) return { items: [], nodes: [], edges: [] };
+
+            // Assemble nodes, edges & tree items in deterministic sorted order
+            const branchItems: TreeItem[] = [];
+            const branchNodes: Node<CanvasNodeData>[] = [];
+            const branchEdges: Edge<CanvasEdgeData>[] = [];
+            for (let i = 0; i < items.length; i++) {
+              const entry = items[i];
+              if (entry.isDir) {
+                const normSub = normalizePath(entry.path);
+                const nid = scopedDiskId(projectId, true, entry.path);
+                const legacyId = legacyDiskId(true, entry.path);
+                const saved = savedMap.get(nid) ?? savedMap.get(legacyId);
+                if (!savedMap.has(nid) && savedMap.has(legacyId)) {
+                  legacyRemap.set(legacyId, nid);
+                }
+                const subItems = subItemsMap.get(normSub) ?? [];
+                const isExp = expandedDirs.has(normSub);
+                const tintIdx =
+                  typeof saved?.data.tintIdx === "number"
+                    ? saved.data.tintIdx
+                    : (depth + i) % PASTEL_TINTS.length;
+                const pinned = saved?.data.pinned === true;
+                const nodeNote = typeof saved?.data.nodeNote === "string" ? saved.data.nodeNote : "";
+                const hasRecent =
+                  isRecentlyModified(entry.modified) ||
+                  subItems.some((c) => isRecentlyModified(c.modified));
+                const subDirsCount = subItems.filter((c) => c.isDir).length;
+                const subFilesCount = subItems.length - subDirsCount;
+                const childSummaryParts: string[] = [];
+                if (subDirsCount > 0) childSummaryParts.push(`文件夹 ${subDirsCount}`);
+                if (subFilesCount > 0) childSummaryParts.push(`文件 ${subFilesCount}`);
+
+                const node: Node<CanvasNodeData> = {
+                  id: nid,
+                  type: "folder",
+                  deletable: false,
+                  position: { x: 0, y: 0 },
+                  data: {
+                    title: entry.name,
+                    filePath: entry.path,
+                    modified: entry.modified,
+                    tintIdx,
+                    pinned,
+                    nodeNote,
+                    childCount: subItems.length,
+                    childSummary: childSummaryParts.join(" · "),
+                    expanded: isExp,
+                    previewItems: subItems.slice(0, 3),
+                    hasRecent,
+                    isDiskSynced: true,
+                    ...common,
+                  },
+                };
+                branchNodes.push(node);
+                branchEdges.push({
+                  id: `e:${parentId}->${nid}`,
+                  source: parentId,
+                  sourceHandle: parentId === rootId ? "r" : undefined,
+                  target: nid,
+                  type: "mind",
+                });
+
+                const subRes = isExp ? expandedResults.get(normSub) : undefined;
+                if (subRes) {
+                  branchNodes.push(...subRes.nodes);
+                  branchEdges.push(...subRes.edges);
+                }
+                const estHeight =
+                  (!isExp && subItems.length > 0 ? 58 + Math.min(subItems.length, 3) * 24 + 14 : 60) +
+                  (nodeNote ? 22 : 0);
+                estHeightMap.set(nid, estHeight);
+                branchItems.push({
+                  id: nid,
+                  height: estHeight,
+                  node,
+                  children: subRes?.items ?? [],
+                });
+              } else {
+                const nid = scopedDiskId(projectId, false, entry.path);
+                const legacyId = legacyDiskId(false, entry.path);
+                const saved = savedMap.get(nid) ?? savedMap.get(legacyId);
+                if (!savedMap.has(nid) && savedMap.has(legacyId)) {
+                  legacyRemap.set(legacyId, nid);
+                }
+                const pinned = saved?.data.pinned === true;
+                const nodeNote = typeof saved?.data.nodeNote === "string" ? saved.data.nodeNote : "";
+                const isImg = isPreviewableImageExt(entry.ext);
+                const node: Node<CanvasNodeData> = {
+                  id: nid,
+                  type: "file",
+                  deletable: false,
+                  position: { x: 0, y: 0 },
+                  data: {
+                    title: entry.name,
+                    filePath: entry.path,
+                    ext: entry.ext,
+                    size: entry.size,
+                    modified: entry.modified,
+                    pinned,
+                    nodeNote,
+                    isDiskSynced: true,
+                    ...common,
+                  },
+                };
+                branchNodes.push(node);
+                branchEdges.push({
+                  id: `e:${parentId}->${nid}`,
+                  source: parentId,
+                  sourceHandle: parentId === rootId ? "r" : undefined,
+                  target: nid,
+                  type: "mind",
+                });
+                const estHeight = (isImg ? 152 : 56) + (nodeNote ? 22 : 0);
+                estHeightMap.set(nid, estHeight);
+                branchItems.push({
+                  id: nid,
+                  height: estHeight,
+                  node,
+                  children: [],
+                });
+              }
+            }
+            return { items: branchItems, nodes: branchNodes, edges: branchEdges };
+          };
+
+          const builtRoot = await buildChildren(rootId, activeRoot, 0, new Set(), rootEntries);
+          rootTree.children = builtRoot.items;
+          collectedNodes.push(...builtRoot.nodes);
+          collectedEdges.push(...builtRoot.edges);
+          rootNode.data.childCount = rootTree.children.length;
         }
 
-        // Preserve manual nodes (notes, links, groups, and manually added external file cards)
+        if (isCancelled()) return;
+        setDirChildrenMap(nextDirMap);
+
+        const autoPos = new Map<string, { x: number; y: number }>();
+        assignTreePositions(rootTree, 80, 60, autoPos);
+
+        // Attach ProjectInfoNode vertically centered to the LEFT of ProjectRootNode
+        const infoNodes: Node<CanvasNodeData>[] = [];
+        const rootPos = autoPos.get(rootId) ?? { x: 80, y: 60 };
+        const infoId = "info:project";
+        const hasTags = safeJsonParse<string[]>(projectRef.current.tagsJson, []).length > 0;
+        const estInfoH = hasTags ? 194 : 168;
+        estHeightMap.set(infoId, estInfoH);
+        infoNodes.push({
+          id: infoId,
+          type: "projectInfo",
+          deletable: false,
+          draggable: false,
+          hidden: !showProjectInfoRef.current,
+          position: { x: rootPos.x - 264 - GAP_X, y: rootPos.y + Math.round((92 - estInfoH) / 2) },
+          data: {
+            title: "项目信息",
+            project: projectRef.current,
+            projectArchiveCount: projectArchiveCountRef.current,
+            projectTodoCount: projectTodoCountRef.current,
+            locationCount: locationCountRef.current,
+            isDiskSynced: true,
+            ...common,
+          },
+        });
+        collectedEdges.push({
+          id: `e:${rootId}->${infoId}`,
+          source: rootId,
+          sourceHandle: "l",
+          target: infoId,
+          targetHandle: "r",
+          hidden: !showProjectInfoRef.current,
+          type: "mind",
+        });
+
+        const positionedDiskNodes = [...infoNodes, rootNode, ...collectedNodes].map((n) => ({
+          ...n,
+          position: autoPos.get(n.id) ?? n.position,
+        }));
+
+        // Preserve manual Deskflow-only notes (skip legacy link cards)
         const manualNodes: Node<CanvasNodeData>[] = [];
         for (const n of savedMap.values()) {
-          if (n.id.startsWith("dir:") || n.id.startsWith("file:")) continue;
-          const nodeType =
-            n.kind === "file" || n.kind === "group" || n.kind === "link" ? n.kind : "note";
+          if (
+            n.id.startsWith("dir:") ||
+            n.id.startsWith("file:") ||
+            n.id.startsWith("root:") ||
+            n.id.startsWith("info:") ||
+            n.id.startsWith("prompt:") ||
+            n.kind === "link"
+          ) {
+            continue;
+          }
           manualNodes.push({
             id: n.id,
-            type: nodeType,
+            type: "note",
             position: { x: n.x, y: n.y },
-            parentId: n.parentGroupId ?? undefined,
-            zIndex: n.zIndex ?? (nodeType === "group" ? -1 : 3),
-            style:
-              n.width || n.height
-                ? { width: n.width ?? undefined, height: n.height ?? undefined }
-                : nodeType === "group"
-                ? { width: 380, height: 260 }
-                : undefined,
-            data: {
-              ...n.data,
-              isDiskSynced: false,
-              ...commonCallbacks,
-            },
+            zIndex: 3,
+            data: { ...n.data, isDiskSynced: false, ...common },
           });
+          estHeightMap.set(n.id, 152);
         }
 
-        const mergedNodes = [...manualNodes.filter((m) => m.type === "group"), ...diskNodes, ...manualNodes.filter((m) => m.type !== "group")];
-        const validIds = new Set(mergedNodes.map((m) => m.id));
-        const loadedEdges: Edge<CanvasEdgeData>[] = snap.edges
-          .filter((e) => validIds.has(e.sourceId) && validIds.has(e.targetId))
-          .map((e) => ({
-            id: e.id,
-            source: e.sourceId,
-            target: e.targetId,
-            type: "editable",
-            label: e.label,
-            markerEnd: { type: MarkerType.ArrowClosed },
-            data: { label: e.label, onRename: renameEdgeById },
-          }));
+        const didMigrate = legacyRemap.size > 0;
+        if (didMigrate) {
+          for (const [legacyId, newId] of legacyRemap) {
+            const oldRec = savedNodesMapRef.current.get(legacyId);
+            if (oldRec) {
+              savedNodesMapRef.current.delete(legacyId);
+              savedNodesMapRef.current.set(newId, { ...oldRec, id: newId });
+            }
+          }
+          for (const [eid, edge] of savedEdgesMapRef.current) {
+            const nextSrc = legacyRemap.get(edge.sourceId) ?? edge.sourceId;
+            const nextTgt = legacyRemap.get(edge.targetId) ?? edge.targetId;
+            if (nextSrc !== edge.sourceId || nextTgt !== edge.targetId) {
+              savedEdgesMapRef.current.set(eid, { ...edge, sourceId: nextSrc, targetId: nextTgt });
+            }
+          }
+        }
 
-        setNodes(mergedNodes);
-        setEdges(loadedEdges);
+        const allNodes = [...positionedDiskNodes, ...manualNodes];
+        const validIds = new Set(allNodes.map((n) => n.id));
+        const manualEdges: Edge<CanvasEdgeData>[] = snap.edges
+          .filter((e) => !e.id.startsWith("e:"))
+          .map((e) => {
+            const srcId = legacyRemap.get(e.sourceId) ?? e.sourceId;
+            const tgtId = legacyRemap.get(e.targetId) ?? e.targetId;
+            return { ...e, sourceId: srcId, targetId: tgtId };
+          })
+          .filter((e) => validIds.has(e.sourceId) && validIds.has(e.targetId))
+          .map((e) => {
+            const parsedStyle = safeJsonParse<CSSProperties>(e.styleJson || "{}", {});
+            return {
+              id: e.id,
+              source: e.sourceId,
+              sourceHandle: e.sourceId === "root:project" ? "r" : undefined,
+              target: e.targetId,
+              type: "mind",
+              label: e.label,
+              style: Object.keys(parsedStyle).length > 0 ? parsedStyle : undefined,
+              data: { label: e.label, onRename: renameEdgeById },
+            };
+          });
+
+        setNodes(allNodes);
+        setEdges([...collectedEdges, ...manualEdges]);
         setLoaded(true);
 
-        const dirKey = `${projectId}::${currentDir}`;
-        if (fitDoneForDirRef.current !== dirKey && mergedNodes.length > 0) {
-          fitDoneForDirRef.current = dirKey;
-          window.setTimeout(() => {
-            fitView({ padding: 0.16, maxZoom: 1 });
-          }, 80);
+        if (forceRelayout || didInitialFitRef.current !== fitKey) {
+          didInitialFitRef.current = fitKey;
+          if (rafReadyRef.current !== null) {
+            window.cancelAnimationFrame(rafReadyRef.current);
+            rafReadyRef.current = null;
+          }
+          const widthOf = (t?: string) =>
+            t === "root"
+              ? 228
+              : t === "projectInfo"
+              ? 264
+              : t === "bindPrompt"
+              ? 216
+              : t === "folder"
+              ? 240
+              : t === "note"
+              ? 189
+              : 196;
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const n of allNodes) {
+            if (n.hidden) continue;
+            const w = widthOf(n.type);
+            const h = estHeightMap.get(n.id) ?? 72;
+            if (n.position.x < minX) minX = n.position.x;
+            if (n.position.y < minY) minY = n.position.y;
+            if (n.position.x + w > maxX) maxX = n.position.x + w;
+            if (n.position.y + h > maxY) maxY = n.position.y + h;
+          }
+          const cw = containerRef.current?.clientWidth ?? 0;
+          const ch = containerRef.current?.clientHeight ?? 0;
+          if (revealFallbackRef.current !== null) {
+            window.clearTimeout(revealFallbackRef.current);
+            revealFallbackRef.current = null;
+          }
+          revealFallbackRef.current = window.setTimeout(() => {
+            revealFallbackRef.current = null;
+            if (!isCancelled()) setViewportReady(true);
+          }, 450);
+          if (cw >= 120 && ch >= 120 && Number.isFinite(minX)) {
+            const outlineOffset = outlineOpenRef.current
+              ? cw >= 860
+                ? 240
+                : cw >= 720
+                ? 208
+                : 176
+              : 0;
+            const availW = Math.max(cw - outlineOffset, 220);
+            const bw = Math.max(maxX - minX, 1);
+            const bh = Math.max(maxY - minY, 1);
+            const zoom = Math.min(0.95, Math.max(0.25, Math.min((availW * 0.86) / bw, (ch * 0.78) / bh)));
+            const x = outlineOffset + (availW - bw * zoom) / 2 - minX * zoom;
+            const y = (ch - bh * zoom) / 2 - minY * zoom;
+            setViewport({ x, y, zoom }, { duration: forceRelayout ? 240 : 0 });
+            rafReadyRef.current = window.requestAnimationFrame(() => {
+              rafReadyRef.current = null;
+              if (revealFallbackRef.current !== null) {
+                window.clearTimeout(revealFallbackRef.current);
+                revealFallbackRef.current = null;
+              }
+              if (!isCancelled()) setViewportReady(true);
+            });
+          } else {
+            rafReadyRef.current = window.requestAnimationFrame(() => {
+              fitView({ padding: 0.24, maxZoom: 0.95, duration: 0 });
+              rafReadyRef.current = window.requestAnimationFrame(() => {
+                rafReadyRef.current = null;
+                if (revealFallbackRef.current !== null) {
+                  window.clearTimeout(revealFallbackRef.current);
+                  revealFallbackRef.current = null;
+                }
+                if (!isCancelled()) setViewportReady(true);
+              });
+            });
+          }
+        } else {
+          setViewportReady(true);
+        }
+        if (didMigrate && !isCancelled()) {
+          nodesRef.current = allNodes;
+          edgesRef.current = [...collectedEdges, ...manualEdges];
+          loadedRef.current = true;
+          hydratingRef.current = false;
+          void persistCanvasNow();
         }
       } catch (err) {
         if (!isCancelled()) {
-          toast.error(`加载画布失败：${err}`);
+          toast.error(`加载项目导图失败：${String(err)}`);
           setLoaded(true);
+          setViewportReady(true);
         }
       } finally {
-        if (!isCancelled()) {
-          setSyncing(false);
-          window.setTimeout(() => {
-            hydratingRef.current = false;
-          }, 120);
+        if (!isCancelled() && hydrateGenRef.current === myHydrateGen) {
+          hydrateTimerRef.current = window.setTimeout(() => {
+            hydrateTimerRef.current = null;
+            if (hydrateGenRef.current === myHydrateGen) {
+              hydratingRef.current = false;
+            }
+          }, 80);
         }
       }
     },
     [
       projectId,
-      currentDir,
+      activeRoot,
+      expandedDirs,
+      sortMode,
+      showHidden,
+      rules,
       isHiddenByRule,
+      resetCtrlDragState,
+      flushPendingSave,
+      persistCanvasNow,
       patchNodeData,
       deleteNodeById,
-      handleDrillDir,
+      handleToggleExpand,
       handleCreateFileInDir,
-      onOpenFolderInWorkbench,
+      stableOpenInList,
+      handleArchiveEntry,
+      handleDeleteEntry,
       handleDropFileToFolder,
+      stableBindLocation,
+      stableEditProject,
+      stableOpenArchives,
+      stableOpenTodos,
+      handlePreviewNode,
       renameEdgeById,
       setNodes,
       setEdges,
       fitView,
+      setViewport,
     ]
   );
 
+  // Update ProjectRootNode & ProjectInfoNode in-place without triggering a full canvasLoad + fsListDir rebuild
+  useEffect(() => {
+    setNodes((nds) => {
+      let changed = false;
+      const next = nds.map((n) => {
+        if (n.id === "info:project") {
+          const nextHidden = !showProjectInfo;
+          if (
+            n.hidden === nextHidden &&
+            n.data.project === project &&
+            n.data.projectArchiveCount === projectArchiveCount &&
+            n.data.projectTodoCount === projectTodoCount &&
+            n.data.locationCount === locations.length
+          ) {
+            return n;
+          }
+          changed = true;
+          return {
+            ...n,
+            hidden: nextHidden,
+            data: {
+              ...n.data,
+              project,
+              projectArchiveCount,
+              projectTodoCount,
+              locationCount: locations.length,
+            },
+          };
+        }
+        if (n.id === "root:project") {
+          if (n.data.title === projectName && n.data.progress === projectProgress) {
+            return n;
+          }
+          changed = true;
+          return {
+            ...n,
+            data: { ...n.data, title: projectName, progress: projectProgress },
+          };
+        }
+        return n;
+      });
+      return changed ? next : nds;
+    });
+    setEdges((eds) => {
+      let changed = false;
+      const next = eds.map((e) => {
+        if (e.id === "e:root:project->info:project") {
+          const nextHidden = !showProjectInfo;
+          if (e.hidden === nextHidden) return e;
+          changed = true;
+          return { ...e, hidden: nextHidden };
+        }
+        return e;
+      });
+      return changed ? next : eds;
+    });
+  }, [project, projectName, projectProgress, projectArchiveCount, projectTodoCount, locations.length, showProjectInfo, setNodes, setEdges]);
+
+  // Vertically center ProjectInfoNode against ProjectRootNode once measured heights arrive
+  useEffect(() => {
+    const rootNode = nodes.find((n) => n.id === "root:project");
+    const infoNode = nodes.find((n) => n.id === "info:project");
+    if (!rootNode || !infoNode || infoNode.hidden) return;
+    const rootH = rootNode.measured?.height;
+    const infoH = infoNode.measured?.height;
+    if (!rootH || !infoH) return;
+    const infoW = infoNode.measured?.width ?? 264;
+    const targetX = Math.round(rootNode.position.x - infoW - GAP_X);
+    const targetY = Math.round(rootNode.position.y + (rootH - infoH) / 2);
+    if (Math.abs(infoNode.position.x - targetX) < 1 && Math.abs(infoNode.position.y - targetY) < 1) {
+      return;
+    }
+    setNodes((nds) =>
+      nds.map((n) =>
+        n.id === "info:project" ? { ...n, position: { x: targetX, y: targetY } } : n
+      )
+    );
+  }, [nodes, setNodes]);
+
+  // Track Ctrl/Meta modifier state for Ctrl+Left-Drag move, and Escape to exit note placement mode
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Control" || e.key === "Meta") ctrlHeldRef.current = true;
+      if (e.key === "Escape") {
+        if (placingNote) setPlacingNote(false);
+        if (dragMoveRef.current) resetCtrlDragState(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Control" || e.key === "Meta") ctrlHeldRef.current = false;
+    };
+    const onBlur = () => {
+      ctrlHeldRef.current = false;
+      if (dragMoveRef.current) resetCtrlDragState(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [placingNote, resetCtrlDragState]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? 0;
+      if (w <= 0) return;
+      const prev = prevWidthRef.current;
+      prevWidthRef.current = w;
+      if (w < 820 && (prev === null || prev >= 820)) {
+        setOutlineOpen(false);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
-    syncCanvasFromDisk(() => cancelled);
+    const force = forceRelayoutNextRef.current;
+    forceRelayoutNextRef.current = false;
+    buildMindMap(() => cancelled, force);
     return () => {
       cancelled = true;
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      if (rafReadyRef.current !== null) {
+        window.cancelAnimationFrame(rafReadyRef.current);
+        rafReadyRef.current = null;
+      }
+      if (revealFallbackRef.current !== null) {
+        window.clearTimeout(revealFallbackRef.current);
+        revealFallbackRef.current = null;
+      }
+      if (hydrateTimerRef.current !== null) {
+        window.clearTimeout(hydrateTimerRef.current);
+        hydrateTimerRef.current = null;
+      }
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        persistCanvasNow();
+      }
     };
-  }, [syncCanvasFromDisk, fsTick]);
+  }, [buildMindMap, fsTick, relayoutTick, persistCanvasNow]);
 
-  // Native OS drag-and-drop files onto canvas currentDir
+  // Execute deferred jump once the target node becomes visible in `nodes`
   useEffect(() => {
+    const targetId = pendingJumpNodeIdRef.current;
+    if (!targetId) return;
+    const target = nodes.find((n) => n.id === targetId && !n.hidden);
+    if (!target) return;
+    pendingJumpNodeIdRef.current = null;
+    setNodes((nds) => nds.map((n) => ({ ...n, selected: n.id === targetId })));
+    setCenter(target.position.x + 132, target.position.y + 60, { zoom: 1, duration: 350 });
+  }, [nodes, setNodes, setCenter]);
+
+  // Unified keyboard shortcuts for selected disk nodes (guarded against inputs, modals & menus)
+  useEffect(() => {
+    const onKey = async (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        tag === "button" ||
+        tag === "a" ||
+        el?.isContentEditable
+      ) {
+        return;
+      }
+      if (placingNote) return;
+      if (el?.closest('[data-preview-drawer="true"]')) return;
+      if (el && el !== document.body && containerRef.current && !containerRef.current.contains(el)) {
+        return;
+      }
+      if (
+        renameModal ||
+        noteModal ||
+        diskPrompt ||
+        archiveTarget ||
+        moveTarget ||
+        useUiStore.getState().commandPaletteOpen ||
+        document.querySelector('[role="menu"], [role="dialog"], [aria-modal="true"]')
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const sel = nodesRef.current.find((n) => n.selected && n.data.filePath);
+      if (!sel || !sel.data.filePath) return;
+      const filePath = sel.data.filePath;
+      const title = sel.data.title || basename(filePath);
+      if (e.code === "Space") {
+        e.preventDefault();
+        handlePreviewNode({
+          name: title,
+          path: filePath,
+          isDir: sel.type === "folder",
+          size: sel.data.size ?? 0,
+          modified: sel.data.modified ?? null,
+          ext: sel.data.ext ?? extOf(filePath),
+          isHidden: false,
+        });
+      } else if (e.key === "F2") {
+        e.preventDefault();
+        setRenameVal(title);
+        setRenameModal({ path: filePath, currentName: title });
+      } else if (e.key.toLowerCase() === "e" && (sel.type === "folder" || sel.type === "file")) {
+        e.preventDefault();
+        const curNote = sel.data.nodeNote ?? "";
+        setNoteVal(curNote);
+        setNoteModal({ nodeId: sel.id, title, value: curNote });
+      } else if (e.key === "Enter" && (sel.type === "folder" || sel.type === "file")) {
+        e.preventDefault();
+        if (sel.type === "folder") handleToggleExpand(filePath);
+        else ipc.fsOpen(filePath).catch((err) => toast.error(String(err)));
+      } else if ((e.key === "Delete" || e.key === "Backspace") && (sel.type === "folder" || sel.type === "file")) {
+        e.preventDefault();
+        if (!window.confirm(`确认将「${title}」移入系统回收站吗？`)) return;
+        try {
+          await ipc.fsTrash([filePath], false);
+          toast.success("已移入系统回收站");
+          bumpFsTick();
+        } catch (err) {
+          toast.error(String(err));
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    placingNote,
+    renameModal,
+    noteModal,
+    diskPrompt,
+    archiveTarget,
+    moveTarget,
+    handlePreviewNode,
+    handleToggleExpand,
+    bumpFsTick,
+  ]);
+
+  // OS Drag-and-drop into activeRoot
+  useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     getCurrentWebview()
       .onDragDropEvent(async (event) => {
-        if (!currentDir) return;
+        if (disposed || !activeRoot) return;
         if (event.payload.type === "over" || event.payload.type === "enter") {
           setDragOverOs(true);
         } else if (event.payload.type === "leave") {
@@ -1102,8 +2367,8 @@ function CanvasInner({
           const paths = event.payload.paths;
           if (paths.length > 0) {
             try {
-              const copied = await ipc.fsCopy(paths, currentDir);
-              toast.success(`已将 ${copied.length} 个文件复制到当前目录并在画布更新`);
+              const copied = await ipc.fsCopy(paths, activeRoot);
+              toast.success(`已将 ${copied.length} 个文件复制到项目根目录`);
               bumpFsTick();
             } catch (err) {
               toast.error(`拖入复制失败: ${String(err)}`);
@@ -1112,68 +2377,25 @@ function CanvasInner({
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
-    return () => unlisten?.();
-  }, [currentDir, bumpFsTick]);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [activeRoot, bumpFsTick]);
 
-  // Debounced auto-save (keeps off-screen saved positions from other drilled dirs)
+  // Debounced auto-save for folder tint colors + manual notes/links + manual edges
   useEffect(() => {
     if (!loaded || hydratingRef.current) return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
-      const currentMap = new Map<string, SaveCanvasNodeInput>();
-      for (const n of nodes) {
-        const cleanData: Record<string, unknown> = {
-          title: n.data.title,
-          text: n.data.text,
-          url: n.data.url,
-          color: n.data.color,
-          collapsed: n.data.collapsed,
-          filePath: n.data.isDiskSynced ? undefined : n.data.filePath,
-        };
-        currentMap.set(n.id, {
-          id: n.id,
-          kind: n.type ?? "note",
-          x: n.position.x,
-          y: n.position.y,
-          width: typeof n.style?.width === "number" ? n.style.width : n.measured?.width ?? null,
-          height: typeof n.style?.height === "number" ? n.style.height : n.measured?.height ?? null,
-          dataJson: JSON.stringify(cleanData),
-          parentGroupId: n.parentId ?? null,
-          zIndex: n.zIndex ?? (n.type === "group" ? -1 : 2),
-        });
-      }
-
-      // Preserve saved positions of disk nodes belonging to other drilled directories
-      for (const [id, meta] of savedMetaRef.current.entries()) {
-        if (!currentMap.has(id) && (id.startsWith("dir:") || id.startsWith("file:"))) {
-          currentMap.set(id, {
-            id: meta.id,
-            kind: meta.kind,
-            x: meta.x,
-            y: meta.y,
-            width: meta.width,
-            height: meta.height,
-            dataJson: JSON.stringify(meta.data),
-            parentGroupId: meta.parentGroupId,
-            zIndex: meta.zIndex,
-          });
-        }
-      }
-
-      const saveNodes = Array.from(currentMap.values());
-      const saveEdges: SaveCanvasEdgeInput[] = edges.map((e) => ({
-        id: e.id,
-        sourceId: e.source,
-        targetId: e.target,
-        label: String(e.data?.label ?? e.label ?? ""),
-        styleJson: "{}",
-      }));
-      ipc.canvasSave(projectId, saveNodes, saveEdges).catch(() => {});
-    }, 550);
-  }, [nodes, edges, loaded, projectId]);
+      saveTimerRef.current = null;
+      persistCanvasNow();
+    }, 600);
+  }, [nodes, edges, loaded, persistCanvasNow]);
 
   const onConnect = useCallback(
     (conn: Connection) => {
@@ -1181,8 +2403,7 @@ function CanvasInner({
         addEdge(
           {
             ...conn,
-            type: "editable",
-            markerEnd: { type: MarkerType.ArrowClosed },
+            type: "mind",
             data: { label: "", onRename: renameEdgeById },
           },
           eds
@@ -1192,88 +2413,249 @@ function CanvasInner({
     [setEdges, renameEdgeById]
   );
 
-  const centerPos = () =>
-    screenToFlowPosition({ x: window.innerWidth * 0.52, y: window.innerHeight * 0.45 });
-
-  const addNoteCard = () => {
-    const pos = centerPos();
-    const id = `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setNodes((nds) => [
-      ...nds,
-      {
+  const createNoteAt = useCallback(
+    (pos: { x: number; y: number }, anchorNodeId?: string, anchorLabel?: string) => {
+      const id = `note-${projectId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newNode: Node<CanvasNodeData> = {
         id,
         type: "note",
-        position: { x: pos.x - 104, y: pos.y - 60 },
+        position: pos,
         zIndex: 3,
         data: {
-          title: "新便签",
+          title: anchorLabel ? `${anchorLabel} · 便签` : "新便签",
           text: "",
           color: NOTE_COLORS[0],
+          autoFocus: true,
+          isDiskSynced: false,
           projectId,
           onPatch: patchNodeData,
           onDelete: deleteNodeById,
         },
-      },
-    ]);
+      };
+      const nextNodes = [...nodesRef.current, newNode];
+      nodesRef.current = nextNodes;
+      setNodes(nextNodes);
+
+      if (anchorNodeId) {
+        const edgeId = `note-edge-${projectId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+        const style: CSSProperties = { strokeDasharray: "4 4" };
+        const newEdge: Edge<CanvasEdgeData> = {
+          id: edgeId,
+          source: anchorNodeId,
+          sourceHandle: anchorNodeId === "root:project" ? "r" : undefined,
+          target: id,
+          type: "mind",
+          style,
+          data: { label: "", onRename: renameEdgeById },
+        };
+        const nextEdges = [...edgesRef.current, newEdge];
+        edgesRef.current = nextEdges;
+        setEdges(nextEdges);
+        savedEdgesMapRef.current.set(edgeId, {
+          id: edgeId,
+          sourceId: anchorNodeId,
+          targetId: id,
+          label: "",
+          styleJson: JSON.stringify(style),
+        });
+      }
+      toast.success("已添加便签（仅在 Deskflow 内展示）");
+    },
+    [projectId, patchNodeData, deleteNodeById, renameEdgeById, setNodes, setEdges]
+  );
+
+  const createNoteBesideNode = useCallback(
+    (targetNode: Node<CanvasNodeData>) => {
+      const nodeW = targetNode.measured?.width ?? (targetNode.type === "root" ? 228 : targetNode.type === "folder" ? 240 : 196);
+      const nodeH = targetNode.measured?.height ?? 84;
+      const existingAttachedCount = edgesRef.current.filter(
+        (e) => e.source === targetNode.id && e.target.startsWith("note-")
+      ).length;
+      const offsetY = existingAttachedCount * 156;
+      const placeBelow = targetNode.type === "root" || !!targetNode.data.expanded;
+      const pos = placeBelow
+        ? { x: targetNode.position.x + 12, y: targetNode.position.y + nodeH + 20 + offsetY }
+        : { x: targetNode.position.x + nodeW + 36, y: targetNode.position.y + offsetY };
+      const label = targetNode.data.title || (targetNode.data.filePath ? basename(targetNode.data.filePath) : undefined);
+      createNoteAt(pos, targetNode.id, label);
+    },
+    [createNoteAt]
+  );
+
+  addNoteBesideNodeByIdRef.current = (nodeId: string) => {
+    const target = nodesRef.current.find((n) => n.id === nodeId);
+    if (target) createNoteBesideNode(target);
   };
 
-  const addLinkCard = () => {
-    const pos = centerPos();
-    const id = `link-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setNodes((nds) => [
-      ...nds,
-      {
-        id,
-        type: "link",
-        position: { x: pos.x - 120, y: pos.y - 60 },
-        zIndex: 3,
-        data: {
-          title: "参考网页",
-          url: "https://",
-          text: "",
-          projectId,
-          onPatch: patchNodeData,
-          onDelete: deleteNodeById,
-        },
-      },
-    ]);
-  };
+  const activeRootRef = useRef(activeRoot);
+  activeRootRef.current = activeRoot;
 
-  const addTopicGroup = () => {
-    const pos = centerPos();
-    const id = `group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setNodes((nds) => [
-      {
-        id,
-        type: "group",
-        position: { x: pos.x - 190, y: pos.y - 130 },
-        style: { width: 380, height: 260 },
-        zIndex: -1,
-        data: {
-          title: "主题分组",
-          projectId,
-          onPatch: patchNodeData,
-          onDelete: deleteNodeById,
-        },
-      },
-      ...nds,
-    ]);
-  };
+  const findCtrlDropTarget = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      dragged: { nodeId: string; srcPath: string; isDir: boolean }
+    ): { id: string; dirPath: string; label: string } | null => {
+      const pt = screenToFlowPosition({ x: clientX, y: clientY });
+      const normSrc = normalizePath(dragged.srcPath);
+      const normSrcParent = normalizePath(dirname(dragged.srcPath));
+      const candidates: { id: string; dirPath: string; label: string; x: number; y: number; w: number; h: number }[] = [];
+      for (const n of nodesRef.current) {
+        if (n.hidden || n.id === dragged.nodeId) continue;
+        if (n.type === "folder" && n.data.filePath) {
+          candidates.push({
+            id: n.id,
+            dirPath: n.data.filePath,
+            label: n.data.title || basename(n.data.filePath),
+            x: n.position.x,
+            y: n.position.y,
+            w: n.measured?.width ?? 240,
+            h: n.measured?.height ?? 80,
+          });
+        } else if (n.type === "root" && activeRootRef.current) {
+          candidates.push({
+            id: n.id,
+            dirPath: activeRootRef.current,
+            label: "项目根目录",
+            x: n.position.x,
+            y: n.position.y,
+            w: n.measured?.width ?? 228,
+            h: n.measured?.height ?? 92,
+          });
+        }
+      }
+      for (const c of candidates) {
+        if (pt.x < c.x || pt.x > c.x + c.w || pt.y < c.y || pt.y > c.y + c.h) continue;
+        const normTarget = normalizePath(c.dirPath);
+        if (dragged.isDir && (normTarget === normSrc || normTarget.startsWith(`${normSrc}/`))) {
+          continue;
+        }
+        if (normTarget === normSrcParent) continue;
+        return { id: c.id, dirPath: c.dirPath, label: c.label };
+      }
+      return null;
+    },
+    [screenToFlowPosition]
+  );
 
-  const handleAutoLayout = () => {
-    setNodes((nds) => computeAutoLayout(nds));
-    window.setTimeout(() => fitView({ padding: 0.16, maxZoom: 1, duration: 280 }), 50);
-    toast.success("已按目录与文件整齐排版");
-  };
+  const handleNodeDragStart = useCallback(
+    (event: React.MouseEvent | MouseEvent | TouchEvent, node: Node<CanvasNodeData>) => {
+      const hasMod = ("ctrlKey" in event && (event.ctrlKey || event.metaKey)) || ctrlHeldRef.current;
+      if (!hasMod || (node.type !== "folder" && node.type !== "file") || !node.data.filePath) {
+        dragMoveRef.current = null;
+        return;
+      }
+      const srcName = node.data.title || basename(node.data.filePath);
+      dragMoveRef.current = {
+        nodeId: node.id,
+        srcPath: node.data.filePath,
+        srcName,
+        isDir: node.type === "folder",
+        origPos: { x: node.position.x, y: node.position.y },
+      };
+      ctrlDropTargetIdRef.current = null;
+      setCtrlDropTargetId(null);
+      setCtrlDragLabel(`拖到目标文件夹以移动「${srcName}」`);
+    },
+    []
+  );
 
-  const clearManualCards = () => {
-    if (!window.confirm("确定清空所有手动添加的便签、网页链接、主题分组和连线吗？（真实本地文件夹与文件不会受到任何影响）")) {
-      return;
+  const handleNodeDrag = useCallback(
+    (event: React.MouseEvent | MouseEvent | TouchEvent, node: Node<CanvasNodeData>) => {
+      const dragInfo = dragMoveRef.current;
+      if (!dragInfo || dragInfo.nodeId !== node.id) return;
+      const clientX =
+        "clientX" in event ? event.clientX : event.touches?.[0]?.clientX ?? 0;
+      const clientY =
+        "clientY" in event ? event.clientY : event.touches?.[0]?.clientY ?? 0;
+      const hit = findCtrlDropTarget(clientX, clientY, dragInfo);
+      const nextId = hit?.id ?? null;
+      if (ctrlDropTargetIdRef.current !== nextId) {
+        ctrlDropTargetIdRef.current = nextId;
+        setCtrlDropTargetId(nextId);
+      }
+      setCtrlDragLabel(
+        hit
+          ? `松开移入「${hit.label}」`
+          : `拖到目标文件夹以移动「${dragInfo.srcName}」`
+      );
+    },
+    [findCtrlDropTarget]
+  );
+
+  const handleNodeDragStop = useCallback(
+    async (_event: React.MouseEvent | MouseEvent | TouchEvent, node: Node<CanvasNodeData>) => {
+      const dragInfo = dragMoveRef.current;
+      if (!dragInfo || dragInfo.nodeId !== node.id) return;
+      const targetId = ctrlDropTargetIdRef.current;
+      dragMoveRef.current = null;
+      ctrlDropTargetIdRef.current = null;
+      setCtrlDropTargetId(null);
+      setCtrlDragLabel(null);
+
+      // Snap dragged node back to tree layout position immediately
+      setNodes((nds) =>
+        nds.map((n) => (n.id === node.id ? { ...n, position: dragInfo.origPos } : n))
+      );
+
+      if (!targetId) return;
+      const targetNode = nodesRef.current.find((n) => n.id === targetId);
+      const targetDir =
+        targetNode?.type === "root" ? activeRootRef.current : targetNode?.data.filePath;
+      const targetLabel =
+        targetNode?.type === "root"
+          ? "项目根目录"
+          : targetNode?.data.title || (targetDir ? basename(targetDir) : "");
+      if (!targetDir) return;
+      try {
+        const moved = await ipc.fsMove([dragInfo.srcPath], targetDir);
+        if (moved[0]) {
+          await remapDiskNodeMetadata(dragInfo.isDir, dragInfo.srcPath, moved[0]);
+        }
+        toast.success(`已将「${dragInfo.srcName}」移入「${targetLabel}」`);
+        bumpFsTick();
+      } catch (e) {
+        toast.error(`移动失败：${String(e)}`);
+      }
+    },
+    [setNodes, remapDiskNodeMetadata, bumpFsTick]
+  );
+
+  const expandAll = async () => {
+    const startRoot = activeRoot;
+    if (!startRoot) return;
+    const maxFolders = 60;
+    const allDirs = new Set<string>();
+    const visited = new Set<string>();
+    let truncated = false;
+    const walk = async (dir: string, depth: number) => {
+      if (depth > 5 || allDirs.size >= maxFolders || activeRootRef.current !== startRoot) {
+        if (allDirs.size >= maxFolders) truncated = true;
+        return;
+      }
+      const norm = normalizePath(dir);
+      if (visited.has(norm)) return;
+      visited.add(norm);
+      const raw = await ipc.fsListDir(dir, true).catch(() => [] as FsEntry[]);
+      const dirs = raw.filter((e) => e.isDir && !isHiddenByRule(e.name, e.ext, e.isHidden));
+      for (const d of dirs) {
+        if (allDirs.size >= maxFolders) {
+          truncated = true;
+          return;
+        }
+        allDirs.add(normalizePath(d.path));
+        if (depth < 5) await walk(d.path, depth + 1);
+      }
+    };
+    await walk(startRoot, 0);
+    if (activeRootRef.current !== startRoot) return;
+    setExpandedDirs(allDirs);
+    if (truncated) {
+      toast.info(`已自动展开前 ${maxFolders} 个文件夹，更深或更多目录可手动点「+」继续展开`);
     }
-    setNodes((nds) => nds.filter((n) => n.data.isDiskSynced));
-    setEdges([]);
-    toast.success("已清空自定义卡片");
   };
+
+  const collapseAll = () => setExpandedDirs(new Set());
 
   const submitDiskPrompt = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1293,243 +2675,854 @@ function CanvasInner({
     }
   };
 
-  // Breadcrumbs inside activeRoot
-  const breadcrumbs = useMemo(() => {
-    if (!activeRoot || !currentDir) return [];
-    const rootNorm = normalizePath(activeRoot);
-    const curNorm = normalizePath(currentDir);
-    if (!curNorm.startsWith(rootNorm)) {
-      return [{ label: basename(currentDir), path: currentDir }];
-    }
-    const rel = currentDir.slice(activeRoot.length).replace(/^[\\/]+/, "");
-    const parts = rel ? rel.split(/[\\/]/) : [];
-    const sep = activeRoot.includes("\\") ? "\\" : "/";
-    const list = [{ label: basename(activeRoot) || activeRoot, path: activeRoot }];
-    let acc = activeRoot.replace(/[\\/]+$/, "");
-    for (const part of parts) {
-      acc += `${sep}${part}`;
-      list.push({ label: part, path: acc });
-    }
-    return list;
-  }, [activeRoot, currentDir]);
-
   const locateMatches = useMemo(() => {
     const q = locateQuery.trim().toLowerCase();
     if (!q) return [];
     return nodes
-      .filter((n) => {
-        const title = String(n.data.title ?? "").toLowerCase();
-        const text = String(n.data.text ?? "").toLowerCase();
-        const childHit = n.data.children?.some((c) => c.name.toLowerCase().includes(q));
-        return title.includes(q) || text.includes(q) || childHit;
-      })
+      .filter((n) => String(n.data.title ?? "").toLowerCase().includes(q))
       .slice(0, 8);
   }, [nodes, locateQuery]);
 
-  const jumpToNode = (n: Node<CanvasNodeData>) => {
-    setNodes((nds) => nds.map((item) => ({ ...item, selected: item.id === n.id })));
-    setCenter(n.position.x + 125, n.position.y + 90, { zoom: 1, duration: 350 });
+  const jumpToNode = (nodeId: string) => {
+    const target = nodes.find((n) => n.id === nodeId);
+    if (!target) return;
+    setNodes((nds) => nds.map((n) => ({ ...n, selected: n.id === nodeId })));
+    setCenter(target.position.x + 120, target.position.y + 40, { zoom: 1, duration: 350 });
     setLocateOpen(false);
     setLocateQuery("");
+  };
+
+  const renderOutlineTree = (
+    entries: FsEntry[],
+    depth = 0,
+    ancestors: Set<string> = new Set()
+  ): React.ReactNode =>
+    entries.map((entry) => {
+      const norm = normalizePath(entry.path);
+      const nid = scopedDiskId(projectId, entry.isDir, entry.path);
+      const isExp = entry.isDir && expandedDirs.has(norm) && !ancestors.has(norm);
+      const children = entry.isDir ? dirChildrenMap.get(norm) ?? [] : [];
+      const nextAnc = isExp ? new Set([...ancestors, norm]) : ancestors;
+      return (
+        <div key={entry.path}>
+          <div
+            style={{ paddingLeft: 6 + depth * 12 }}
+            className="flex items-center gap-1 rounded-lg pr-1.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {entry.isDir ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleToggleExpand(entry.path);
+                }}
+                className="flex size-4 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] cursor-pointer"
+                title={isExp ? "收起" : "展开"}
+              >
+                {isExp ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+              </button>
+            ) : (
+              <span className="size-4 shrink-0" />
+            )}
+            <button
+              type="button"
+              onClick={() => jumpToNode(nid)}
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left cursor-pointer"
+            >
+              <FileThumb
+                path={entry.path}
+                ext={entry.ext}
+                isDir={entry.isDir}
+                className="size-3.5 shrink-0 overflow-hidden rounded-xs"
+                iconClassName="size-3"
+              />
+              <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+              {entry.isDir && children.length > 0 && (
+                <span className="shrink-0 tabular-nums text-[10px] text-[var(--text-muted)]">
+                  {children.length}
+                </span>
+              )}
+            </button>
+          </div>
+          {isExp && children.length > 0 && renderOutlineTree(children, depth + 1, nextAnc)}
+        </div>
+      );
+    });
+
+  const expandSubtree = async (rootDir: string) => {
+    const startRoot = activeRootRef.current;
+    const myGen = ++expandSubtreeGenRef.current;
+    const maxFolders = 40;
+    const toAdd = new Set<string>([normalizePath(rootDir)]);
+    const visited = new Set<string>();
+    let truncated = false;
+    const walk = async (dir: string, depth: number) => {
+      if (
+        depth > 4 ||
+        toAdd.size >= maxFolders ||
+        expandSubtreeGenRef.current !== myGen ||
+        activeRootRef.current !== startRoot
+      ) {
+        if (toAdd.size >= maxFolders) truncated = true;
+        return;
+      }
+      const norm = normalizePath(dir);
+      if (visited.has(norm)) return;
+      visited.add(norm);
+      const raw = await ipc.fsListDir(dir, true).catch(() => [] as FsEntry[]);
+      if (expandSubtreeGenRef.current !== myGen || activeRootRef.current !== startRoot) return;
+      const dirs = raw.filter((e) => e.isDir && !isHiddenByRule(e.name, e.ext, e.isHidden));
+      for (const d of dirs) {
+        if (toAdd.size >= maxFolders) {
+          truncated = true;
+          return;
+        }
+        toAdd.add(normalizePath(d.path));
+        if (depth < 4) await walk(d.path, depth + 1);
+      }
+    };
+    await walk(rootDir, 0);
+    if (expandSubtreeGenRef.current !== myGen || activeRootRef.current !== startRoot) return;
+    setExpandedDirs((prev) => new Set([...prev, ...toAdd]));
+    if (truncated) {
+      toast.info(`已展开前 ${maxFolders} 个子目录，更深分支可继续手动点「+」展开`);
+    }
+  };
+
+  const handleNodeContextMenu = (event: React.MouseEvent, node: Node<CanvasNodeData>) => {
+    if (node.type !== "folder" && node.type !== "file") {
+      if (
+        (node.type === "root" || node.type === "projectInfo" || node.type === "note") &&
+        !(event.target as HTMLElement | null)?.closest("input, textarea")
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const path = node.data.filePath;
+    if (!path) return;
+    const entry: FsEntry = {
+      name: node.data.title || basename(path),
+      path,
+      isDir: node.type === "folder",
+      size: node.data.size ?? 0,
+      modified: node.data.modified ?? null,
+      ext: node.data.ext ?? extOf(path),
+      isHidden: false,
+    };
+    setCtxMenu({
+      x: event.clientX,
+      y: event.clientY,
+      kind: node.type,
+      nodeId: node.id,
+      entry,
+      tintIdx: node.data.tintIdx ?? 0,
+      pinned: !!node.data.pinned,
+      nodeNote: node.data.nodeNote ?? "",
+      expanded: !!node.data.expanded,
+    });
+  };
+
+  const handlePaneContextMenu = (event: React.MouseEvent | MouseEvent) => {
+    event.preventDefault();
+    setCtxMenu({
+      x: event.clientX,
+      y: event.clientY,
+      kind: "pane",
+    });
+  };
+
+  const submitRenameModal = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!renameModal || !renameVal.trim()) return;
+    if (renameVal.trim() === renameModal.currentName) {
+      setRenameModal(null);
+      return;
+    }
+    try {
+      const renamed = await ipc.fsRename(renameModal.path, renameVal.trim());
+      await remapDiskNodeMetadata(renamed.isDir, renameModal.path, renamed.path);
+      toast.success(`已重命名为「${renameVal.trim()}」`);
+      setRenameModal(null);
+      bumpFsTick();
+    } catch (err) {
+      toast.error(String(err));
+    }
+  };
+
+  const submitNoteModal = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!noteModal) return;
+    patchNodeData(noteModal.nodeId, { nodeNote: noteVal.trim() });
+    setNoteModal(null);
+    toast.success("节点备注已保存");
+  };
+
+  const buildCanvasMenuItems = (): ContextMenuItem[] => {
+    if (!ctxMenu) return [];
+    if (ctxMenu.kind === "pane") {
+      return [
+        {
+          label: "新建目录",
+          icon: <FolderPlus className="size-3.5 text-amber-500" />,
+          disabled: !activeRoot,
+          onClick: () => {
+            if (!activeRoot) return;
+            setDiskPromptVal("新建文件夹");
+            setDiskPrompt({ kind: "mkdir", parentDir: activeRoot, title: "在项目根目录新建目录" });
+          },
+        },
+        {
+          label: "新建文件",
+          icon: <FilePlus className="size-3.5" />,
+          disabled: !activeRoot,
+          onClick: () => activeRoot && handleCreateFileInDir(activeRoot),
+        },
+        {
+          label: "在此处添加便签",
+          icon: <StickyNote className="size-3.5 text-amber-500" />,
+          onClick: () => {
+            const pos = screenToFlowPosition({ x: ctxMenu.x, y: ctxMenu.y });
+            createNoteAt(pos);
+          },
+        },
+        {
+          label: "展开全部目录",
+          icon: <UnfoldVertical className="size-3.5" />,
+          dividerBefore: true,
+          disabled: !activeRoot,
+          onClick: expandAll,
+        },
+        {
+          label: "折叠全部目录",
+          icon: <FoldVertical className="size-3.5" />,
+          disabled: !activeRoot,
+          onClick: collapseAll,
+        },
+        {
+          label: "整齐重排",
+          icon: <LayoutGrid className="size-3.5" />,
+          onClick: requestRelayout,
+        },
+        {
+          label: "适应视图",
+          icon: <Maximize2 className="size-3.5" />,
+          onClick: () => fitView({ padding: 0.28, maxZoom: 0.95, duration: 240 }),
+        },
+      ];
+    }
+
+    const entry = ctxMenu.entry;
+    const nodeId = ctxMenu.nodeId;
+    if (!entry || !nodeId) return [];
+    const isFolder = ctxMenu.kind === "folder";
+
+    const items: ContextMenuItem[] = [];
+    if (isFolder) {
+      items.push(
+        {
+          label: ctxMenu.expanded ? "收起分支" : "展开分支",
+          icon: ctxMenu.expanded ? <Minus className="size-3.5" /> : <Plus className="size-3.5" />,
+          shortcut: "Enter",
+          onClick: () => handleToggleExpand(entry.path),
+        },
+        {
+          label: "全部展开此分支",
+          icon: <UnfoldVertical className="size-3.5" />,
+          onClick: () => expandSubtree(entry.path),
+        },
+        {
+          label: "聚焦此文件夹",
+          icon: <Search className="size-3.5" />,
+          onClick: () => jumpToNode(nodeId),
+        },
+        {
+          label: "预览文件夹概览",
+          icon: <Eye className="size-3.5" />,
+          shortcut: "空格",
+          onClick: () => handlePreviewNode(entry),
+        },
+        {
+          label: "在列表中打开",
+          icon: <FolderSearch className="size-3.5" />,
+          onClick: () => stableOpenInList(entry.path),
+        }
+      );
+    } else {
+      items.push(
+        {
+          label: "预览",
+          icon: <Eye className="size-3.5" />,
+          shortcut: "空格",
+          onClick: () => handlePreviewNode(entry),
+        },
+        {
+          label: "用系统默认程序打开",
+          icon: <ExternalLink className="size-3.5" />,
+          shortcut: "Enter",
+          onClick: () => ipc.fsOpen(entry.path).catch((e) => toast.error(String(e))),
+        }
+      );
+    }
+
+    items.push({
+      label: "在资源管理器中显示",
+      icon: <FolderTree className="size-3.5" />,
+      onClick: () => ipc.fsReveal(entry.path).catch((e) => toast.error(String(e))),
+    });
+
+    if (isFolder) {
+      items.push(
+        {
+          label: "新建子文件夹",
+          icon: <FolderPlus className="size-3.5 text-amber-500" />,
+          dividerBefore: true,
+          onClick: () => {
+            setDiskPromptVal("新建文件夹");
+            setDiskPrompt({ kind: "mkdir", parentDir: entry.path, title: `在「${entry.name}」新建子文件夹` });
+          },
+        },
+        {
+          label: "新建文件",
+          icon: <FilePlus className="size-3.5" />,
+          onClick: () => handleCreateFileInDir(entry.path),
+        }
+      );
+    }
+
+    items.push(
+      {
+        label: "重命名",
+        icon: <Edit3 className="size-3.5" />,
+        shortcut: "F2",
+        dividerBefore: !isFolder,
+        onClick: () => {
+          setRenameVal(entry.name);
+          setRenameModal({ path: entry.path, currentName: entry.name });
+        },
+      },
+      {
+        label: ctxMenu.pinned ? "取消置顶" : "置顶",
+        icon: <Pin className="size-3.5" />,
+        onClick: async () => {
+          const nextPinned = !ctxMenu.pinned;
+          patchNodeData(nodeId, { pinned: nextPinned });
+          toast.success(nextPinned ? "已置顶该节点" : "已取消置顶");
+          await persistCanvasNow();
+          setRelayoutTick((t) => t + 1);
+        },
+      },
+      {
+        label: ctxMenu.nodeNote ? "编辑备注…" : "添加备注…",
+        icon: <StickyNote className="size-3.5 text-amber-500" />,
+        shortcut: "E",
+        onClick: () => {
+          const cur = ctxMenu.nodeNote ?? "";
+          setNoteVal(cur);
+          setNoteModal({ nodeId, title: entry.name, value: cur });
+        },
+      },
+      {
+        label: "在旁边添加便签",
+        icon: <StickyNote className="size-3.5 text-amber-500" />,
+        onClick: () => addNoteBesideNodeByIdRef.current(nodeId),
+      }
+    );
+
+    if (isFolder) {
+      items.push({
+        label: "切换色调",
+        icon: <Palette className="size-3.5" />,
+        onClick: () => {
+          const nextTint = ((ctxMenu.tintIdx ?? 0) + 1) % PASTEL_TINTS.length;
+          patchNodeData(nodeId, { tintIdx: nextTint });
+        },
+      });
+    }
+
+    items.push({
+      label: isFolder ? "归档此目录…" : "归档此文件…",
+      icon: <Archive className="size-3.5 text-[var(--accent)]" />,
+      onClick: () => handleArchiveEntry(entry),
+    });
+
+    items.push({
+      label: sortMode === "time" ? "改为按名称排序" : "按时间排序",
+      icon: <LayoutGrid className="size-3.5" />,
+      dividerBefore: true,
+      onClick: () => setSortMode((m) => (m === "time" ? "name" : "time")),
+    });
+
+    if (isFolder) {
+      items.push({
+        label: "存为标准目录模板",
+        icon: <FolderTree className="size-3.5" />,
+        onClick: async () => {
+          try {
+            const rels = await collectRelativeFolderTree(entry.path, 3, 200);
+            if (rels.length === 0) {
+              toast.info("当前文件夹下没有子目录");
+              return;
+            }
+            const stdTpl = templates.find((t) => t.id === "tpl-general") ?? templates[0];
+            await saveTemplate({
+              id: stdTpl?.id ?? "tpl-general",
+              name: "标准项目目录",
+              description: "项目内一键套用的标准目录结构",
+              treeJson: JSON.stringify(rels),
+            });
+            toast.success(`已用「${entry.name}」的 ${rels.length} 个子目录更新标准模板`);
+          } catch (e) {
+            toast.error(String(e));
+          }
+        },
+      });
+    }
+
+    items.push(
+      {
+        label: "创建关联待办",
+        icon: <CheckSquare className="size-3.5 text-emerald-500" />,
+        onClick: async () => {
+          try {
+            await createTodo({
+              title: isFolder ? `处理目录：${entry.name}` : `跟进文件：${entry.name}`,
+              projectId,
+              files: isFolder ? undefined : [entry.path],
+            });
+            toast.success("已创建关联待办");
+          } catch (e) {
+            toast.error(String(e));
+          }
+        },
+      },
+      {
+        label: "创建副本",
+        icon: <Copy className="size-3.5" />,
+        dividerBefore: true,
+        onClick: async () => {
+          try {
+            await ipc.fsDuplicate(entry.path);
+            toast.success("已创建副本");
+            bumpFsTick();
+          } catch (e) {
+            toast.error(String(e));
+          }
+        },
+      },
+      {
+        label: "移动到…",
+        icon: <FolderInput className="size-3.5" />,
+        onClick: () =>
+          setMoveTarget({
+            name: entry.name,
+            path: entry.path,
+            isDir: entry.isDir,
+          }),
+      },
+      {
+        label: "复制路径",
+        icon: <Copy className="size-3.5" />,
+        onClick: async () => {
+          try {
+            await navigator.clipboard.writeText(entry.path);
+            toast.success("已复制路径");
+          } catch (e) {
+            toast.error(String(e));
+          }
+        },
+      },
+      {
+        label: isFolder ? "删除目录（移入回收站）" : "删除文件（移入回收站）",
+        icon: <Trash2 className="size-3.5" />,
+        shortcut: "Del",
+        danger: true,
+        dividerBefore: true,
+        onClick: () => handleDeleteEntry(entry),
+      }
+    );
+
+    return items;
   };
 
   const nodeTypes = useMemo(() => NODE_TYPES, []);
   const edgeTypes = useMemo(() => EDGE_TYPES, []);
 
   return (
-    <div className="relative h-full w-full bg-[var(--bg-canvas)]">
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={nodeTypes}
-        edgeTypes={edgeTypes}
-        onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
-        onConnect={onConnect}
-        deleteKeyCode={["Delete", "Backspace"]}
+    <CtrlDropTargetContext.Provider value={ctrlDropTargetId}>
+      <div
+        ref={containerRef}
+        className={`relative h-full w-full @container ${placingNote ? "cursor-crosshair" : ""} ${
+          !viewportReady ? "df-canvas-pending" : ""
+        }`}
       >
-        <Background variant={BackgroundVariant.Dots} gap={18} size={1} />
-        <Controls position="bottom-left" className="!m-3 !overflow-hidden !rounded-lg !border !border-[var(--border-subtle)] !shadow-sm" />
-        {nodes.length > 0 && (
+        <PlacingNoteContext.Provider value={placingNote}>
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            onNodesChange={onNodesChange}
+            onEdgesChange={handleEdgesChange}
+          onConnect={onConnect}
+          onNodeContextMenu={handleNodeContextMenu}
+          onPaneContextMenu={handlePaneContextMenu}
+          onNodeClick={(_event, node) => {
+            if (placingNote && (node.type === "folder" || node.type === "file" || node.type === "root")) {
+              createNoteBesideNode(node);
+              setPlacingNote(false);
+            }
+          }}
+          onPaneClick={(event) => {
+            if (placingNote) {
+              const pos = screenToFlowPosition({ x: event.clientX, y: event.clientY });
+              createNoteAt(pos);
+              setPlacingNote(false);
+              return;
+            }
+            setCtxMenu(null);
+            setPreviewTarget(null);
+          }}
+          onNodeDragStart={handleNodeDragStart}
+          onNodeDrag={handleNodeDrag}
+          onNodeDragStop={handleNodeDragStop}
+          onMoveStart={() => setCtxMenu(null)}
+          multiSelectionKeyCode={null}
+          deleteKeyCode={["Delete", "Backspace"]}
+          minZoom={0.25}
+          maxZoom={2}
+        >
+        <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--border-strong)" />
+
+        {showMiniMap && nodes.length > 0 && (
           <MiniMap
             position="bottom-right"
             zoomable
             pannable
-            className="!m-3 !overflow-hidden !rounded-lg !border !border-[var(--border-subtle)] !shadow-sm"
+            className="!m-4 !overflow-hidden !rounded-xl !border !border-[var(--glass-border)] !bg-[var(--glass-surface-strong)] !shadow-lg !backdrop-blur-md"
           />
         )}
 
-        {/* Top-left Toolbar */}
-        <Panel position="top-left" className="!m-3">
-          <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 p-1.5 shadow-sm backdrop-blur-xs">
-            {locations.length > 1 && (
-              <select
-                value={activeRoot}
-                onChange={(e) => {
-                  setActiveRoot(e.target.value);
-                  setCurrentDir(e.target.value);
-                }}
-                className="h-7 max-w-[140px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 text-xs outline-none"
-              >
-                {locations.map((l) => (
-                  <option key={l.id} value={l.path}>
-                    {l.label}
-                  </option>
-                ))}
-              </select>
-            )}
-
-            {breadcrumbs.length > 1 && (
-              <Button
-                size="icon"
-                variant="ghost"
-                className="size-7"
-                title="返回上一级目录"
-                onClick={() => setCurrentDir(breadcrumbs[breadcrumbs.length - 2].path)}
-              >
-                <ArrowLeft className="size-3.5" />
-              </Button>
-            )}
-
-            {breadcrumbs.length > 0 && (
-              <div className="flex items-center gap-0.5 rounded-md bg-[var(--bg-canvas)] px-1.5 py-1 text-[11px]">
-                {breadcrumbs.map((seg, i) => (
-                  <span key={seg.path} className="inline-flex items-center gap-0.5">
-                    {i > 0 && <span className="text-[var(--text-muted)]">/</span>}
+        {/* Top-Left Collapsible Directory Outline (like Image #4) */}
+        <Panel position="top-left" className="!m-4">
+          {outlineOpen ? (
+            <div className="lg-card flex max-h-[60vh] w-40 flex-col overflow-hidden @[720px]:w-48 @[860px]:w-56">
+              <div className="flex items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-3 py-2">
+                <span className="text-xs font-semibold">
+                  目录{" "}
+                  <span className="ml-1 font-normal tabular-nums text-[var(--text-muted)]">
+                    {outlineEntries.length}
+                  </span>
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSortMode((m) => (m === "name" ? "time" : "name"))}
+                    className="rounded-full bg-[var(--bg-muted)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--accent)] cursor-pointer"
+                    title={sortMode === "time" ? "当前按修改时间排序，点击切换按名称" : "当前按名称排序，点击切换按修改时间"}
+                  >
+                    {sortMode === "time" ? "时间" : "名称"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOutlineOpen(false)}
+                    className="flex size-5 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    title="收起目录"
+                  >
+                    <ChevronLeft className="size-3.5" />
+                  </button>
+                </div>
+              </div>
+              {locations.length > 1 && (
+                <div className="border-b border-[var(--border-subtle)] px-2 py-1.5">
+                  <select
+                    value={activeRoot}
+                    onChange={(e) => onSelectRoot(e.target.value)}
+                    className="h-7 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-muted)]/60 px-2 text-xs outline-none"
+                  >
+                    {locations.map((l) => (
+                      <option key={l.id} value={l.path}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="overflow-y-auto p-1.5">
+                {/* Project info & quick-links section (matching Image #1) */}
+                <div className="mb-2 border-b border-[var(--border-subtle)] pb-2">
+                  <div className="mb-1 flex items-center justify-between px-2">
+                    <span className="text-[10.5px] font-medium text-[var(--text-muted)]">项目</span>
                     <button
                       type="button"
-                      onClick={() => setCurrentDir(seg.path)}
-                      className="max-w-[110px] truncate rounded px-1 hover:bg-[var(--bg-hover)] font-medium cursor-pointer"
+                      onClick={() => setShowProjectInfo((v) => !v)}
+                      title={showProjectInfo ? "隐藏画布上的项目信息卡" : "显示画布上的项目信息卡"}
+                      className="flex size-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)] cursor-pointer"
                     >
-                      {seg.label}
+                      {showProjectInfo ? <Eye className="size-3" /> : <EyeOff className="size-3" />}
                     </button>
-                  </span>
-                ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!showProjectInfo) {
+                        pendingJumpNodeIdRef.current = "info:project";
+                        setShowProjectInfo(true);
+                      } else {
+                        jumpToNode("info:project");
+                      }
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <Info className="size-3.5 shrink-0 text-[var(--accent)]" />
+                    <span className="min-w-0 flex-1 truncate">项目信息</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenArchives}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <Archive className="size-3.5 shrink-0 text-sky-500" />
+                    <span className="min-w-0 flex-1 truncate">项目归档</span>
+                    <span className="shrink-0 tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                      {projectArchiveCount}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenTodos}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <CheckSquare className="size-3.5 shrink-0 text-emerald-500" />
+                    <span className="min-w-0 flex-1 truncate">关联待办</span>
+                    <span className="shrink-0 tabular-nums text-[10.5px] text-[var(--text-muted)]">
+                      {projectTodoCount}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Files nested tree section */}
+                <div className="mb-1 flex items-center justify-between px-2">
+                  <span className="text-[10.5px] font-medium text-[var(--text-muted)]">文件</span>
+                  {activeRoot && (
+                    <button
+                      type="button"
+                      onClick={() => jumpToNode("root:project")}
+                      className="text-[10px] text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      回到根
+                    </button>
+                  )}
+                </div>
+
+                {!activeRoot ? (
+                  <button
+                    type="button"
+                    onClick={onBindLocation}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-xs text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                  >
+                    <FolderPlus className="size-3.5" />
+                    <span>关联项目文件夹…</span>
+                  </button>
+                ) : outlineEntries.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={onApplyStandardTemplate}
+                    className="w-full rounded-lg px-2 py-4 text-center text-[11px] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                  >
+                    目录为空，点击一键套用标准模板
+                  </button>
+                ) : (
+                  renderOutlineTree(outlineEntries, 0)
+                )}
               </div>
-            )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setOutlineOpen(true)}
+              className="lg-pill inline-flex h-8 items-center gap-1 rounded-full px-3 text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+            >
+              <span>目录</span>
+              <ChevronRight className="size-3.5" />
+            </button>
+          )}
+        </Panel>
 
-            {currentDir && <span className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />}
+        {/* Top-Right Compact Liquid Glass Action Capsule */}
+        <Panel position="top-right" className="!m-4">
+          <div className="lg-card flex flex-nowrap items-center gap-0.5 rounded-full px-1.5 py-0.5 @[960px]:gap-1 @[960px]:px-2 @[960px]:py-1">
+            <div className="relative shrink-0">
+              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+              <input
+                value={locateQuery}
+                onFocus={() => setLocateOpen(true)}
+                onBlur={() => window.setTimeout(() => setLocateOpen(false), 180)}
+                onChange={(e) => {
+                  setLocateQuery(e.target.value);
+                  setLocateOpen(true);
+                }}
+                placeholder="定位节点…"
+                className="h-7 w-14 rounded-full bg-transparent pr-1 pl-6.5 text-xs outline-none placeholder:text-[var(--text-muted)] focus:w-24 transition-all @[980px]:w-28 @[980px]:pl-7 @[980px]:focus:w-40"
+              />
+              {locateOpen && locateMatches.length > 0 && (
+                <div className="lg-card absolute right-0 z-30 mt-2 w-56 overflow-hidden p-1">
+                  {locateMatches.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        jumpToNode(m.id);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <span className="truncate">{String(m.data.title || "未命名")}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
 
-            {currentDir && (
+            <span className="h-4 w-px shrink-0 bg-[var(--border-subtle)]" />
+
+            {activeRoot && (
               <Button
                 size="sm"
-                variant="outline"
+                variant="ghost"
+                className="h-7 shrink-0 px-1.5 text-xs whitespace-nowrap @[960px]:px-2"
                 onClick={() => {
                   setDiskPromptVal("新建文件夹");
-                  setDiskPrompt({ kind: "mkdir", parentDir: currentDir, title: "在当前目录新建文件夹" });
+                  setDiskPrompt({ kind: "mkdir", parentDir: activeRoot, title: "在项目根目录新建目录" });
                 }}
+                title="在项目根目录新建目录"
               >
                 <FolderPlus className="size-3.5 text-amber-500" />
-                文件夹
+                <span className="hidden @[960px]:inline">新建目录</span>
               </Button>
             )}
-            <Button size="sm" variant="outline" onClick={addNoteCard}>
+
+            <LiquidTabs<"name" | "time">
+              size="xs"
+              className="shrink-0 whitespace-nowrap"
+              value={sortMode}
+              onChange={setSortMode}
+              items={[
+                { value: "name", label: "名称" },
+                { value: "time", label: "时间" },
+              ]}
+            />
+
+            <LiquidTabs<CanvasEdgeStyle>
+              size="xs"
+              className="shrink-0 whitespace-nowrap"
+              value={canvasEdgeStyle}
+              onChange={setCanvasEdgeStyle}
+              items={[
+                { value: "bezier", label: "曲线" },
+                { value: "step", label: "直线" },
+              ]}
+            />
+
+            <Button
+              size="icon"
+              variant={placingNote ? "subtle" : "ghost"}
+              className="shrink-0"
+              title={placingNote ? "取消放置便签 (Esc)" : "点击目录或空白处添加便签（仅 Deskflow 展示）"}
+              onClick={() => setPlacingNote((v) => !v)}
+            >
               <StickyNote className="size-3.5 text-amber-500" />
-              便签
-            </Button>
-            <Button size="sm" variant="outline" onClick={addLinkCard}>
-              <Link2 className="size-3.5 text-sky-500" />
-              链接
-            </Button>
-            <Button size="sm" variant="outline" onClick={addTopicGroup}>
-              <FolderPlus className="size-3.5 text-purple-500" />
-              分组
-            </Button>
-            <span className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />
-            <Button size="sm" variant="ghost" onClick={handleAutoLayout} title="一键按网格整齐重排">
-              <LayoutGrid className="size-3.5" />
-              整齐排版
-            </Button>
-            <Button size="icon" variant="ghost" onClick={() => bumpFsTick()} title="刷新项目目录">
-              <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} />
-            </Button>
-            <Button size="icon" variant="ghost" onClick={() => fitView({ padding: 0.16, maxZoom: 1 })} title="适应视图">
-              <Maximize2 className="size-3.5" />
             </Button>
             <Button
               size="icon"
               variant="ghost"
-              onClick={clearManualCards}
-              title="清空自定义便签/分组/连线（不删硬盘文件）"
-              className="text-red-500 hover:bg-red-500/10"
+              className="shrink-0"
+              title="整齐重排"
+              onClick={requestRelayout}
             >
-              <Trash2 className="size-3.5" />
+              <LayoutGrid className="size-3.5" />
             </Button>
           </div>
         </Panel>
 
-        {/* Top-right node locator */}
-        <Panel position="top-right" className="!m-3">
-          <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-            <Input
-              value={locateQuery}
-              onFocus={() => setLocateOpen(true)}
-              onBlur={() => window.setTimeout(() => setLocateOpen(false), 180)}
-              onChange={(e) => {
-                setLocateQuery(e.target.value);
-                setLocateOpen(true);
-              }}
-              placeholder="定位文件夹/文件/便签…"
-              className="h-8 w-48 bg-[var(--bg-surface)]/95 pl-8 text-xs shadow-sm backdrop-blur-xs"
-            />
-            {locateOpen && locateMatches.length > 0 && (
-              <div className="absolute right-0 mt-1 w-60 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 shadow-xl">
-                {locateMatches.map((m) => (
+        {/* Bottom-Left Horizontal Liquid Glass Control Capsule (like Image #4) */}
+        <Panel position="bottom-left" className="!m-4">
+          <div className="lg-card flex items-center gap-0.5 rounded-full px-1.5 py-1">
+            <Button size="icon" variant="ghost" title="缩小" onClick={() => zoomOut({ duration: 180 })}>
+              <ZoomOut className="size-3.5" />
+            </Button>
+            <Button size="icon" variant="ghost" title="放大" onClick={() => zoomIn({ duration: 180 })}>
+              <ZoomIn className="size-3.5" />
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              title="适应视图"
+              onClick={() => fitView({ padding: 0.22, maxZoom: 1, duration: 240 })}
+            >
+              <Maximize2 className="size-3.5" />
+            </Button>
+            <span className="mx-0.5 h-3.5 w-px bg-[var(--border-subtle)]" />
+            <Button size="icon" variant="ghost" title="展开所有目录" onClick={expandAll}>
+              <UnfoldVertical className="size-3.5" />
+            </Button>
+            <Button size="icon" variant="ghost" title="折叠所有目录" onClick={collapseAll}>
+              <FoldVertical className="size-3.5" />
+            </Button>
+            <Button
+              size="icon"
+              variant={showMiniMap ? "subtle" : "ghost"}
+              title={showMiniMap ? "隐藏缩略图" : "显示缩略图"}
+              onClick={() => setShowMiniMap((v) => !v)}
+            >
+              <MapIcon className="size-3.5" />
+            </Button>
+          </div>
+        </Panel>
+
+        {/* Top-Center Active Mode Pills (Note placement / Ctrl+Drag move) */}
+        {(placingNote || ctrlDragLabel) && (
+          <Panel position="top-center" className="!mt-4">
+            <div className="lg-card flex items-center gap-2 rounded-full border border-[var(--accent)]/35 bg-[var(--glass-surface-strong)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] shadow-md backdrop-blur-xl">
+              {placingNote ? (
+                <>
+                  <StickyNote className="size-3.5 text-amber-500" />
+                  <span>点击任意目录或画布空白处添加便签（仅 Deskflow 内展示 · Esc 取消）</span>
                   <button
-                    key={m.id}
                     type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      jumpToNode(m);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)] cursor-pointer"
+                    onClick={() => setPlacingNote(false)}
+                    className="rounded-full bg-[var(--bg-muted)] px-2 py-0.5 text-[11px] hover:bg-[var(--bg-active)] cursor-pointer"
                   >
-                    <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
-                      {m.type === "folder" ? "📁" : m.type === "file" ? "📄" : m.type === "link" ? "🔗" : "📝"}
-                    </span>
-                    <span className="truncate">{String(m.data.title || "未命名")}</span>
+                    取消
                   </button>
-                ))}
-              </div>
-            )}
-          </div>
-        </Panel>
-
-        {/* Bottom-center hint pill (never overlaps Controls/MiniMap) */}
-        <Panel position="bottom-center" className="!mb-3">
-          <div className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 px-3 py-1 text-[10.5px] text-[var(--text-muted)] shadow-xs backdrop-blur-xs">
-            实时映射本地目录 · 拖动圆点连线 · 拖文件入文件夹卡片即可移动 · 位置自动保存
-          </div>
-        </Panel>
-      </ReactFlow>
-
-      {/* No bound location empty hint overlay */}
-      {locations.length === 0 && nodes.length === 0 && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          <div className="pointer-events-auto flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]/95 p-6 text-center shadow-sm backdrop-blur-xs">
-            <FolderOpen className="size-9 text-[var(--accent)] opacity-75" />
-            <div>
-              <div className="text-sm font-semibold">尚未绑定项目本地文件夹</div>
-              <p className="mt-1 text-xs text-[var(--text-muted)]">
-                绑定目录后，画布会自动将文件夹与图片生成卡片并记忆摆放位置；你也可以直接点左上角添加便签或链接。
-              </p>
+                </>
+              ) : (
+                <>
+                  <FolderInput className="size-3.5 text-[var(--accent)]" />
+                  <span>{ctrlDragLabel}</span>
+                </>
+              )}
             </div>
-            {onBindLocation && (
-              <Button variant="primary" size="sm" onClick={onBindLocation}>
-                <FolderPlus className="size-3.5" />
-                绑定本地文件夹
-              </Button>
-            )}
+          </Panel>
+        )}
+
+        {/* Bottom-Center Subtle Hint Pill */}
+        <Panel position="bottom-center" className="!mb-4 hidden @[1120px]:block">
+          <div className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-surface)] px-3.5 py-1 text-[10.5px] text-[var(--text-muted)] shadow-xs backdrop-blur-md">
+            按住 {platformOs === "macos" ? "⌘" : "Ctrl"} + 左键拖拽目录/文件移入其他目录 · 双击打开 · 空格预览 · 右键更多操作
           </div>
-        </div>
-      )}
+        </Panel>
+        </ReactFlow>
+        </PlacingNoteContext.Provider>
 
       {/* OS Drag-Drop overlay */}
-      {dragOverOs && currentDir && (
-        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-[var(--accent)]/12 backdrop-blur-[1px]">
-          <div className="rounded-2xl border-2 border-dashed border-[var(--accent)] bg-[var(--bg-surface)] px-8 py-5 text-sm font-semibold text-[var(--accent)] shadow-lg">
-            松开即可将文件复制到「{basename(currentDir)}」并显示在画布上
+      {dragOverOs && activeRoot && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-[var(--accent)]/12 backdrop-blur-[2px]">
+          <div className="lg-card px-8 py-5 text-sm font-semibold text-[var(--accent)]">
+            松开即可将文件复制到「{basename(activeRoot)}」
           </div>
         </div>
       )}
@@ -1559,7 +3552,91 @@ function CanvasInner({
           />
         </form>
       </Dialog>
-    </div>
+
+      {/* Rename modal */}
+      <Dialog
+        open={!!renameModal}
+        onClose={() => setRenameModal(null)}
+        title="重命名"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setRenameModal(null)}>
+              取消
+            </Button>
+            <Button variant="primary" onClick={() => submitRenameModal()}>
+              确认
+            </Button>
+          </>
+        }
+      >
+        <form onSubmit={submitRenameModal}>
+          <Input
+            autoFocus
+            value={renameVal}
+            onChange={(e) => setRenameVal(e.target.value)}
+            placeholder="请输入新名称…"
+          />
+        </form>
+      </Dialog>
+
+      {/* Node note modal */}
+      <Dialog
+        open={!!noteModal}
+        onClose={() => setNoteModal(null)}
+        title={`节点备注 · ${noteModal?.title ?? ""}`}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setNoteModal(null)}>
+              取消
+            </Button>
+            <Button variant="primary" onClick={() => submitNoteModal()}>
+              保存备注
+            </Button>
+          </>
+        }
+      >
+        <form onSubmit={submitNoteModal}>
+          <Textarea
+            autoFocus
+            rows={4}
+            value={noteVal}
+            onChange={(e) => setNoteVal(e.target.value)}
+            placeholder="添加备注信息（清空可移除）…"
+          />
+        </form>
+      </Dialog>
+
+      {/* In-app Move dialog (never opens OS directory picker) */}
+      <MoveToFolderDialog
+        open={!!moveTarget}
+        item={moveTarget}
+        roots={moveRoots}
+        onClose={() => setMoveTarget(null)}
+        onMoved={async (movedPaths) => {
+          if (moveTarget && movedPaths[0]) {
+            await remapDiskNodeMetadata(moveTarget.isDir, moveTarget.path, movedPaths[0]);
+          }
+          bumpFsTick();
+        }}
+      />
+
+      {/* Archive dialog (creates index record without copying or hiding files) */}
+      <ArchiveDialog
+        open={!!archiveTarget}
+        target={archiveTarget}
+        onClose={() => setArchiveTarget(null)}
+      />
+
+      {/* Right-click context menu */}
+      <ContextMenu
+        open={!!ctxMenu}
+        x={ctxMenu?.x ?? 0}
+        y={ctxMenu?.y ?? 0}
+        items={buildCanvasMenuItems()}
+        onClose={() => setCtxMenu(null)}
+      />
+      </div>
+    </CtrlDropTargetContext.Provider>
   );
 }
 

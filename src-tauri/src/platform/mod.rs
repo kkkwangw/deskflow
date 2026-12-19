@@ -3,7 +3,6 @@ pub mod windows;
 
 use std::path::Path;
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
 
 use crate::error::AppResult;
 
@@ -22,79 +21,10 @@ pub struct OpenDocInfo {
     pub owner: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DetectedChannel {
-    pub kind: String,
-    pub label: String,
-    pub path: String,
-    pub account: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShellMenuStatus {
-    pub supported: bool,
-    pub enabled: bool,
-}
-
 pub fn platform_info() -> PlatformInfo {
     PlatformInfo {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-    }
-}
-
-pub fn detect_desk_channels(app: &AppHandle) -> Vec<DetectedChannel> {
-    let mut out = Vec::new();
-    if let Ok(dl) = app.path().download_dir() {
-        if dl.is_dir() {
-            out.push(DetectedChannel {
-                kind: "download".into(),
-                label: "系统下载目录".into(),
-                path: dl.to_string_lossy().to_string(),
-                account: None,
-            });
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        out.extend(windows::detect_im_channels());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        out.extend(macos::detect_im_channels());
-    }
-    out
-}
-
-pub fn desk_shell_status() -> ShellMenuStatus {
-    #[cfg(target_os = "windows")]
-    {
-        windows::desk_shell_status()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        ShellMenuStatus {
-            supported: false,
-            enabled: false,
-        }
-    }
-}
-
-pub fn desk_shell_set(enabled: bool, exe_path: &Path) -> AppResult<ShellMenuStatus> {
-    #[cfg(target_os = "windows")]
-    {
-        windows::desk_shell_set(enabled, exe_path)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (enabled, exe_path);
-        Ok(ShellMenuStatus {
-            supported: false,
-            enabled: false,
-        })
     }
 }
 
@@ -115,22 +45,6 @@ pub fn reveal_in_file_manager(path: &Path) -> AppResult<()> {
             path.parent().unwrap_or(path)
         };
         std::process::Command::new("xdg-open").arg(target).spawn()?;
-        Ok(())
-    }
-}
-
-pub fn open_with_default_app(path: &Path) -> AppResult<()> {
-    #[cfg(target_os = "windows")]
-    {
-        windows::open_with_shell(path)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::open_with_default(path)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open").arg(path).spawn()?;
         Ok(())
     }
 }

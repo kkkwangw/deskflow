@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { cn } from "@/lib/utils";
 import { FileTypeIcon } from "./FileTypeIcon";
@@ -23,6 +23,10 @@ export function FileThumb({
   iconClassName?: string;
 }) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [path]);
 
   if (!isDir && path && isPreviewableImageExt(ext) && !failed) {
     return (

@@ -1,29 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
-  BookOpen,
+  Archive,
   CheckSquare,
   DatabaseBackup,
   FolderKanban,
-  Inbox,
-  Library,
+  LayoutDashboard,
   Loader2,
   Moon,
   Plus,
   Search,
   Settings,
-  StickyNote,
   Sun,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ipc, type SearchHit } from "@/lib/ipc";
-import { formatBytes } from "@/lib/format";
+import { formatBytes, safeJsonParse } from "@/lib/format";
 import { useUiStore } from "@/stores/useUiStore";
 import { useProjectStore } from "@/stores/useProjectStore";
 import { useTodoStore } from "@/stores/useTodoStore";
-import { useNoteStore } from "@/stores/useNoteStore";
-import { useKnowledgeStore } from "@/stores/useKnowledgeStore";
-import { useLibraryStore } from "@/stores/useLibraryStore";
+import { useArchiveStore } from "@/stores/useArchiveStore";
 import { FileTypeIcon } from "./FileTypeIcon";
 
 export function CommandPalette() {
@@ -35,11 +31,9 @@ export function CommandPalette() {
     setTheme,
     setPreviewTarget,
   } = useUiStore();
-  const { projects, locations, types } = useProjectStore();
+  const { projects, locations } = useProjectStore();
   const todos = useTodoStore((s) => s.todos);
-  const notes = useNoteStore((s) => s.notes);
-  const docs = useKnowledgeStore((s) => s.docs);
-  const libItems = useLibraryStore((s) => s.items);
+  const archives = useArchiveStore((s) => s.archives);
 
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
@@ -92,31 +86,24 @@ export function CommandPalette() {
       .slice(0, 6);
   }, [todos, q]);
 
-  const matchedNotes = useMemo(() => {
+  const matchedArchives = useMemo(() => {
     if (!q) return [];
-    return notes
-      .filter((n) => n.title.toLowerCase().includes(q) || n.content.toLowerCase().includes(q))
-      .slice(0, 5);
-  }, [notes, q]);
-
-  const matchedDocs = useMemo(() => {
-    if (!q) return [];
-    return docs
-      .filter((d) => d.title.toLowerCase().includes(q) || d.plainText.toLowerCase().includes(q))
-      .slice(0, 6);
-  }, [docs, q]);
-
-  const matchedLibrary = useMemo(() => {
-    if (!q) return [];
-    return libItems
+    return archives
       .filter(
-        (it) =>
-          it.title.toLowerCase().includes(q) ||
-          it.code.toLowerCase().includes(q) ||
-          it.category.toLowerCase().includes(q)
+        (a) =>
+          a.title.toLowerCase().includes(q) ||
+          a.note.toLowerCase().includes(q) ||
+          a.projectName.toLowerCase().includes(q) ||
+          safeJsonParse<string[]>(a.tagsJson, []).some((t) => t.toLowerCase().includes(q))
       )
       .slice(0, 6);
-  }, [libItems, q]);
+  }, [archives, q]);
+
+  const activeProjectIds = useMemo(() => new Set(projects.map((p) => p.id)), [projects]);
+  const activeLocations = useMemo(
+    () => locations.filter((l) => activeProjectIds.has(l.projectId)),
+    [locations, activeProjectIds]
+  );
 
   useEffect(() => {
     if (!commandPaletteOpen) return;
@@ -126,7 +113,7 @@ export function CommandPalette() {
       setSearching(false);
       return;
     }
-    const roots = Array.from(new Set(locations.map((l) => l.path)));
+    const roots = Array.from(new Set(activeLocations.map((l) => l.path)));
     if (roots.length === 0) {
       setHits([]);
       return;
@@ -147,12 +134,12 @@ export function CommandPalette() {
     }, 180);
 
     return () => clearTimeout(timer);
-  }, [commandPaletteOpen, locations, query]);
+  }, [commandPaletteOpen, activeLocations, query]);
 
   if (!commandPaletteOpen) return null;
 
   const rootProjectMap = new Map<string, string>();
-  for (const l of locations) rootProjectMap.set(l.path, l.projectId);
+  for (const l of activeLocations) rootProjectMap.set(l.path, l.projectId);
 
   const isDarkNow =
     theme === "dark" ||
@@ -170,101 +157,74 @@ export function CommandPalette() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 pt-[11vh] px-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/28 px-4 pt-[12vh] backdrop-blur-[3px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setCommandPaletteOpen(false);
       }}
     >
-      <div className="w-full max-w-xl overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
-        <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+      <div role="dialog" aria-modal="true" className="lg-card w-full max-w-xl overflow-hidden shadow-2xl">
+        <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3">
           <Search className="size-4 shrink-0 text-[var(--text-muted)]" />
           <input
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索项目、待办、速记、知识库、资料库或本地文件…"
+            placeholder="搜索项目、本地文件、待办或归档…"
             className="flex-1 bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
           {searching && <Loader2 className="size-4 animate-spin text-[var(--text-muted)]" />}
         </div>
 
-        <div className="max-h-[60vh] overflow-y-auto p-2">
+        <div className="max-h-[58vh] overflow-y-auto p-2">
           {matchedProjects.length > 0 && (
             <div className="mb-2">
-              <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+              <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
                 项目 ({matchedProjects.length})
               </div>
-              {matchedProjects.map((p) => {
-                const pt = types.find((t) => t.id === p.typeId);
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => {
-                      setCommandPaletteOpen(false);
-                      navigate(`/projects/${p.id}`);
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
-                  >
-                    <FolderKanban
-                      className="size-4 shrink-0"
-                      style={{ color: pt?.color ?? "#4f46e5" }}
-                    />
-                    <span className="flex-1 truncate text-[13px] font-medium">{p.name}</span>
-                    {p.code && (
-                      <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                        {p.code}
-                      </span>
-                    )}
-                    <span className="text-[11px] text-[var(--text-muted)]">{pt?.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {matchedDocs.length > 0 && (
-            <div className="mb-2">
-              <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
-                知识库 ({matchedDocs.length})
-              </div>
-              {matchedDocs.map((d) => (
+              {matchedProjects.map((p) => (
                 <button
-                  key={d.id}
+                  key={p.id}
                   type="button"
                   onClick={() => {
                     setCommandPaletteOpen(false);
-                    navigate(`/knowledge?doc=${d.id}`);
+                    navigate(`/projects/${p.id}`);
                   }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
-                  <BookOpen className="size-4 shrink-0 text-[var(--accent)]" />
-                  <span className="flex-1 truncate text-[13px]">{d.icon} {d.title}</span>
+                  <FolderKanban className="size-4 shrink-0 text-[var(--accent)]" />
+                  <span className="flex-1 truncate text-[13px] font-medium">{p.name}</span>
+                  {p.code && (
+                    <span className="rounded-md bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                      {p.code}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
           )}
 
-          {matchedLibrary.length > 0 && (
+          {matchedArchives.length > 0 && (
             <div className="mb-2">
-              <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
-                资料库 ({matchedLibrary.length})
+              <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+                归档 ({matchedArchives.length})
               </div>
-              {matchedLibrary.map((it) => (
+              {matchedArchives.map((a) => (
                 <button
-                  key={it.id}
+                  key={a.id}
                   type="button"
                   onClick={() => {
                     setCommandPaletteOpen(false);
-                    navigate(`/library?item=${it.id}`);
+                    navigate(
+                      `/archives?project=${encodeURIComponent(a.projectId)}&archive=${encodeURIComponent(a.id)}`
+                    );
                   }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
-                  <Library className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                  <span className="flex-1 truncate text-[13px]">{it.title}</span>
-                  {it.code && (
-                    <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                      {it.code}
+                  <Archive className="size-4 shrink-0 text-[var(--accent)]" />
+                  <span className="flex-1 truncate text-[13px]">{a.title}</span>
+                  {a.projectName && (
+                    <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+                      {a.projectName}
                     </span>
                   )}
                 </button>
@@ -274,7 +234,7 @@ export function CommandPalette() {
 
           {matchedTodos.length > 0 && (
             <div className="mb-2">
-              <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+              <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
                 待办 ({matchedTodos.length})
               </div>
               {matchedTodos.map((t) => (
@@ -285,7 +245,7 @@ export function CommandPalette() {
                     setCommandPaletteOpen(false);
                     navigate("/todos");
                   }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
                   <CheckSquare className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span className="flex-1 truncate text-[13px]">{t.title}</span>
@@ -299,33 +259,9 @@ export function CommandPalette() {
             </div>
           )}
 
-          {matchedNotes.length > 0 && (
-            <div className="mb-2">
-              <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
-                速记 ({matchedNotes.length})
-              </div>
-              {matchedNotes.map((n) => (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => {
-                    setCommandPaletteOpen(false);
-                    navigate("/notes");
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
-                >
-                  <StickyNote className="size-4 shrink-0 text-purple-600 dark:text-purple-400" />
-                  <span className="flex-1 truncate text-[13px]">
-                    {n.title || n.content.slice(0, 32)}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
           {q && hits.length > 0 && (
             <div className="mb-2">
-              <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+              <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
                 本地文件 ({hits.length})
               </div>
               {hits.map((h) => (
@@ -348,7 +284,7 @@ export function CommandPalette() {
                       pid
                     );
                   }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
                   <FileTypeIcon ext={h.ext} isDir={h.isDir} />
                   <div className="min-w-0 flex-1">
@@ -366,19 +302,19 @@ export function CommandPalette() {
           )}
 
           <div>
-            <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+            <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
               快捷操作
             </div>
             <button
               type="button"
               onClick={() => {
                 setCommandPaletteOpen(false);
-                navigate("/desk");
+                navigate("/");
               }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
             >
-              <Inbox className="size-4 text-[var(--text-secondary)]" />
-              <span className="text-[13px]">打开案头收件箱</span>
+              <LayoutDashboard className="size-4 text-[var(--text-secondary)]" />
+              <span className="text-[13px]">回到工作台首页</span>
             </button>
             <button
               type="button"
@@ -386,37 +322,15 @@ export function CommandPalette() {
                 setCommandPaletteOpen(false);
                 navigate("/todos");
               }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
             >
               <Plus className="size-4 text-[var(--text-secondary)]" />
-              <span className="text-[13px]">前往待办事项</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setCommandPaletteOpen(false);
-                navigate("/notes");
-              }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              <Plus className="size-4 text-[var(--text-secondary)]" />
-              <span className="text-[13px]">前往速记</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setCommandPaletteOpen(false);
-                navigate("/knowledge");
-              }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              <Plus className="size-4 text-[var(--text-secondary)]" />
-              <span className="text-[13px]">前往知识库</span>
+              <span className="text-[13px]">前往待办清单</span>
             </button>
             <button
               type="button"
               onClick={runBackup}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
             >
               <DatabaseBackup className="size-4 text-[var(--text-secondary)]" />
               <span className="text-[13px]">立即备份本地数据库</span>
@@ -427,7 +341,7 @@ export function CommandPalette() {
                 setTheme(isDarkNow ? "light" : "dark");
                 setCommandPaletteOpen(false);
               }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
             >
               {isDarkNow ? (
                 <Sun className="size-4 text-[var(--text-secondary)]" />
@@ -442,7 +356,7 @@ export function CommandPalette() {
                 setCommandPaletteOpen(false);
                 navigate("/settings");
               }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
             >
               <Settings className="size-4 text-[var(--text-secondary)]" />
               <span className="text-[13px]">打开设置与数据管理</span>

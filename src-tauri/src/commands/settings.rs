@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::db::{BackupFileInfo, DataLocationInfo, DbState};
@@ -85,26 +85,53 @@ pub async fn data_list_backups(db: State<'_, DbState>) -> AppResult<Vec<BackupFi
     db.list_backups().await
 }
 
+async fn sync_close_to_tray(db: &DbState, desktop: &DesktopState) {
+    let pool = db.pool().await;
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT value_json FROM app_settings WHERE key = 'desktop.closeToTray'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+    let enabled = row
+        .and_then(|(s,)| serde_json::from_str::<bool>(&s).ok())
+        .unwrap_or(false);
+    desktop.close_to_tray.store(enabled, Ordering::Relaxed);
+}
+
 #[tauri::command]
-pub async fn data_restore(db: State<'_, DbState>, backup_path: String) -> AppResult<()> {
-    db.restore_backup(backup_path).await
+pub async fn data_restore(
+    db: State<'_, DbState>,
+    desktop: State<'_, DesktopState>,
+    backup_path: String,
+) -> AppResult<()> {
+    db.restore_backup(backup_path).await?;
+    sync_close_to_tray(&db, &desktop).await;
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn data_switch_dir(
     db: State<'_, DbState>,
+    desktop: State<'_, DesktopState>,
     new_dir: String,
     copy_existing: bool,
 ) -> AppResult<DataLocationInfo> {
-    db.switch_data_dir(new_dir, copy_existing).await
+    let info = db.switch_data_dir(new_dir, copy_existing).await?;
+    sync_close_to_tray(&db, &desktop).await;
+    Ok(info)
 }
 
 #[tauri::command]
 pub async fn data_reset_default(
     db: State<'_, DbState>,
+    desktop: State<'_, DesktopState>,
     copy_existing: bool,
 ) -> AppResult<DataLocationInfo> {
-    db.reset_default_data_dir(copy_existing).await
+    let info = db.reset_default_data_dir(copy_existing).await?;
+    sync_close_to_tray(&db, &desktop).await;
+    Ok(info)
 }
 
 #[tauri::command]
@@ -146,16 +173,6 @@ pub async fn desktop_set_close_to_tray(
     .execute(&pool)
     .await?;
     Ok(enabled)
-}
-
-#[tauri::command]
-pub async fn desktop_show(app: AppHandle) -> AppResult<()> {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
-    Ok(())
 }
 
 #[tauri::command]

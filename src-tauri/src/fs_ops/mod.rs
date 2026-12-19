@@ -2,7 +2,7 @@ pub mod archive;
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -10,10 +10,8 @@ use std::time::UNIX_EPOCH;
 
 use base64::Engine;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use walkdir::{DirEntry, WalkDir};
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
 
 use crate::error::{AppError, AppResult};
 
@@ -57,14 +55,6 @@ pub struct TextPreviewResult {
     pub content: String,
     pub truncated: bool,
     pub total_size: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PackagedFile {
-    pub source_path: String,
-    pub rel_path: String,
-    pub size: u64,
 }
 
 #[derive(Default)]
@@ -243,14 +233,25 @@ pub fn move_entries(sources: &[String], dest_dir: &Path) -> AppResult<Vec<String
                 "不能将文件夹移动到自身或子目录中: {name}"
             )));
         }
+        if let Some(parent) = src.parent() {
+            let p_canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            let d_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+            if p_canon == d_canon {
+                continue;
+            }
+        }
         let dest = unique_copy_path(dest_dir, &name, src.is_dir());
-        if fs::rename(src, &dest).is_err() {
-            if src.is_dir() {
-                copy_dir_all(src, &dest)?;
-                fs::remove_dir_all(src)?;
+        if let Err(err) = fs::rename(src, &dest) {
+            if is_cross_device_error(&err) {
+                if src.is_dir() {
+                    copy_dir_all(src, &dest)?;
+                    fs::remove_dir_all(src)?;
+                } else {
+                    fs::copy(src, &dest)?;
+                    fs::remove_file(src)?;
+                }
             } else {
-                fs::copy(src, &dest)?;
-                fs::remove_file(src)?;
+                return Err(err.into());
             }
         }
         moved.push(dest.to_string_lossy().to_string());
@@ -281,7 +282,7 @@ pub fn trash_entries(paths: &[String], permanent: bool) -> AppResult<()> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
 enum TemplateTreeNode {
     Path(String),
@@ -463,9 +464,11 @@ pub fn folder_stats(dir: &Path) -> AppResult<FolderStats> {
     if !dir.is_dir() {
         return Err(AppError::NotFound("目标文件夹不存在".into()));
     }
+    const MAX_FOLDER_STATS_ENTRIES: usize = 50_000;
     let mut file_count = 0usize;
     let mut dir_count = 0usize;
     let mut total_bytes = 0u64;
+    let mut visited = 0usize;
     let mut recent_files: Vec<FsEntry> = Vec::new();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let cutoff_ms = now_ms - 14 * 24 * 60 * 60 * 1000;
@@ -480,11 +483,18 @@ pub fn folder_stats(dir: &Path) -> AppResult<FolderStats> {
         if entry.depth() == 0 {
             continue;
         }
+        visited += 1;
+        if visited > MAX_FOLDER_STATS_ENTRIES {
+            break;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
         if meta.is_dir() {
             dir_count += 1;
+            continue;
+        }
+        if !meta.is_file() {
             continue;
         }
         file_count += 1;
@@ -502,19 +512,24 @@ pub fn folder_stats(dir: &Path) -> AppResult<FolderStats> {
                 let name = entry.file_name().to_string_lossy().to_string();
                 recent_files.push(FsEntry {
                     ext: extract_ext(&name),
+                    is_hidden: is_hidden_entry(&name, path, &meta),
                     name,
                     path: path.to_string_lossy().to_string(),
                     is_dir: false,
                     size,
                     modified: Some(ts),
-                    is_hidden: false,
                 });
             }
         }
     }
 
-    recent_files.sort_by(|a, b| b.modified.cmp(&a.modified));
-    recent_files.truncate(20);
+    // Sort visible files before hidden files so dotfiles never starve visible recent items
+    recent_files.sort_by(|a, b| {
+        a.is_hidden
+            .cmp(&b.is_hidden)
+            .then_with(|| b.modified.cmp(&a.modified))
+    });
+    recent_files.truncate(40);
 
     Ok(FolderStats {
         file_count,
@@ -577,114 +592,6 @@ pub fn write_bytes_base64(path: &Path, data_base64: &str) -> AppResult<FsEntry> 
     build_fs_entry(path)
 }
 
-pub fn create_delivery_package(
-    sources: &[String],
-    output_path: &Path,
-    as_zip: bool,
-) -> AppResult<Vec<PackagedFile>> {
-    if sources.is_empty() {
-        return Err(AppError::InvalidInput("请至少选择一个文件或文件夹".into()));
-    }
-    let mut manifest = Vec::new();
-
-    if as_zip {
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = File::create(output_path)?;
-        let mut zip = ZipWriter::new(file);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-
-        for src_str in sources {
-            let src = Path::new(src_str);
-            if !src.exists() {
-                continue;
-            }
-            let base_name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "item".into());
-
-            if src.is_file() {
-                let size = fs::metadata(src)?.len();
-                zip.start_file(&base_name, opts)?;
-                let mut f = File::open(src)?;
-                std::io::copy(&mut f, &mut zip)?;
-                manifest.push(PackagedFile {
-                    source_path: src_str.clone(),
-                    rel_path: base_name,
-                    size,
-                });
-            } else if src.is_dir() {
-                for entry in WalkDir::new(src).into_iter().flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        continue;
-                    }
-                    let rel = p
-                        .strip_prefix(src)
-                        .map(|r| format!("{}/{}", base_name, r.to_string_lossy().replace('\\', "/")))
-                        .unwrap_or_else(|_| base_name.clone());
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    zip.start_file(&rel, opts)?;
-                    let mut f = File::open(p)?;
-                    std::io::copy(&mut f, &mut zip)?;
-                    manifest.push(PackagedFile {
-                        source_path: p.to_string_lossy().to_string(),
-                        rel_path: rel,
-                        size,
-                    });
-                }
-            }
-        }
-        zip.finish()?;
-    } else {
-        fs::create_dir_all(output_path)?;
-        for src_str in sources {
-            let src = Path::new(src_str);
-            if !src.exists() {
-                continue;
-            }
-            let name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "item".into());
-            let dest = unique_copy_path(output_path, &name, src.is_dir());
-            let dest_name = dest
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or(name);
-            if src.is_dir() {
-                copy_dir_all(src, &dest)?;
-                for entry in WalkDir::new(src).into_iter().flatten() {
-                    if entry.path().is_file() {
-                        let rel = entry
-                            .path()
-                            .strip_prefix(src)
-                            .map(|r| format!("{}/{}", dest_name, r.to_string_lossy().replace('\\', "/")))
-                            .unwrap_or_else(|_| dest_name.clone());
-                        manifest.push(PackagedFile {
-                            source_path: entry.path().to_string_lossy().to_string(),
-                            rel_path: rel,
-                            size: entry.metadata().map(|m| m.len()).unwrap_or(0),
-                        });
-                    }
-                }
-            } else {
-                let size = fs::metadata(src)?.len();
-                fs::copy(src, &dest)?;
-                manifest.push(PackagedFile {
-                    source_path: src_str.clone(),
-                    rel_path: dest_name,
-                    size,
-                });
-            }
-        }
-    }
-
-    Ok(manifest)
-}
-
 fn build_fs_entry(path: &Path) -> AppResult<FsEntry> {
     let meta = fs::metadata(path)?;
     let name = path
@@ -699,7 +606,7 @@ fn build_fs_entry(path: &Path) -> AppResult<FsEntry> {
         .map(|d| d.as_millis() as i64);
     Ok(FsEntry {
         ext: if is_dir { String::new() } else { extract_ext(&name) },
-        is_hidden: is_hidden_name(&name, path),
+        is_hidden: is_hidden_entry(&name, path, &meta),
         name,
         path: path.to_string_lossy().to_string(),
         is_dir,
@@ -739,6 +646,27 @@ fn is_hidden_name(name: &str, _path: &Path) -> bool {
         lower.as_str(),
         "thumbs.db" | "desktop.ini" | "$recycle.bin" | "system volume information"
     )
+}
+
+fn is_hidden_entry(name: &str, path: &Path, meta: &fs::Metadata) -> bool {
+    if is_hidden_name(name, path) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return meta.file_attributes() & 0x2 != 0;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        return meta.st_flags() & 0x8000 != 0;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 fn should_skip_walk(entry: &DirEntry) -> bool {
@@ -781,6 +709,10 @@ fn is_same_or_descendant(src: &Path, dest: &Path) -> bool {
     d == s || d.starts_with(&s)
 }
 
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::CrossesDevices || matches!(err.raw_os_error(), Some(17) | Some(18))
+}
+
 pub fn copy_dir_all(src: &Path, dst: &Path) -> AppResult<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -795,7 +727,3 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> AppResult<()> {
     }
     Ok(())
 }
-
-// Keep unused Write import cleanly silenced if needed
-#[allow(dead_code)]
-fn _touch_write_trait<W: Write>(_w: W) {}

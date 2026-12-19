@@ -28,30 +28,12 @@ interface ProjectState {
   addLocation: (projectId: string, path: string, label?: string) => Promise<ProjectLocationRecord>;
   removeLocation: (id: string) => Promise<void>;
   setPrimaryLocation: (projectId: string, locationId: string) => Promise<void>;
-  saveProjectType: (input: {
-    id?: string;
-    name: string;
-    icon?: string;
-    color?: string;
-    fieldsSchemaJson?: string;
-    sortOrder?: number;
-  }) => Promise<ProjectTypeRecord>;
-  deleteProjectType: (id: string) => Promise<void>;
-  saveStage: (input: {
-    id?: string;
-    typeId: string;
-    name: string;
-    color?: string;
-    sortOrder?: number;
-  }) => Promise<StageRecord>;
-  deleteStage: (id: string) => Promise<void>;
   saveTemplate: (input: {
     id?: string;
     name: string;
     description?: string;
     treeJson: string;
   }) => Promise<FolderTemplateRecord>;
-  deleteTemplate: (id: string) => Promise<void>;
 }
 
 export const useProjectStore = create<ProjectState>((set, get) => ({
@@ -127,36 +109,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     await get().loadSnapshot();
   },
 
-  saveProjectType: async (input) => {
-    const rec = await ipc.projectTypeSave(input);
-    await get().loadSnapshot();
-    return rec;
-  },
-
-  deleteProjectType: async (id) => {
-    await ipc.projectTypeDelete(id);
-    await get().loadSnapshot();
-  },
-
-  saveStage: async (input) => {
-    const rec = await ipc.stageSave(input);
-    await get().loadSnapshot();
-    return rec;
-  },
-
-  deleteStage: async (id) => {
-    await ipc.stageDelete(id);
-    await get().loadSnapshot();
-  },
-
   saveTemplate: async (input) => {
     const rec = await ipc.folderTemplateSave(input);
     await get().loadSnapshot();
     return rec;
-  },
-
-  deleteTemplate: async (id) => {
-    await ipc.folderTemplateDelete(id);
-    await get().loadSnapshot();
   },
 }));

@@ -13,26 +13,10 @@ use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-use commands::desk::DeskLaunchState;
 use commands::settings::DesktopState;
 use db::DbState;
 use fs_ops::SearchCancelState;
-use watcher::{DeskWatcherState, WatcherState};
-
-fn collect_desk_launch_args() -> Vec<String> {
-    let mut out = Vec::new();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--desk" && i + 1 < args.len() {
-            out.push(args[i + 1].clone());
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    out
-}
+use watcher::WatcherState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -97,20 +81,10 @@ pub fn run() {
                 .close_to_tray
                 .store(close_to_tray, Ordering::Relaxed);
 
-            let launch_state = DeskLaunchState::default();
-            let launch_paths = collect_desk_launch_args();
-            if !launch_paths.is_empty() {
-                if let Ok(mut g) = launch_state.pending_paths.lock() {
-                    g.extend(launch_paths);
-                }
-            }
-
             app.manage(db_state);
             app.manage(desktop_state);
             app.manage(SearchCancelState::default());
             app.manage(WatcherState::default());
-            app.manage(DeskWatcherState::default());
-            app.manage(launch_state);
 
             let show_item = MenuItemBuilder::with_id("show", "显示 Deskflow").build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "退出 Deskflow").build(app)?;
@@ -120,6 +94,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
+                .show_menu_on_left_click(false)
                 .tooltip("Deskflow")
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => {
@@ -155,7 +130,9 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            let _ = app.global_shortcut().register("CmdOrCtrl+Shift+Space");
+            if let Err(err) = app.global_shortcut().register("CmdOrCtrl+Shift+Space") {
+                eprintln!("deskflow: failed to register global shortcut: {err}");
+            }
 
             Ok(())
         })
@@ -183,7 +160,6 @@ pub fn run() {
             commands::settings::desktop_get_autostart,
             commands::settings::desktop_set_autostart,
             commands::settings::desktop_set_close_to_tray,
-            commands::settings::desktop_show,
             commands::settings::desktop_quit,
             commands::projects::projects_snapshot,
             commands::projects::project_create,
@@ -194,26 +170,9 @@ pub fn run() {
             commands::projects::project_location_add,
             commands::projects::project_location_remove,
             commands::projects::project_location_set_primary,
-            commands::projects::project_type_save,
-            commands::projects::project_type_delete,
-            commands::projects::stage_save,
-            commands::projects::stage_delete,
-            commands::projects::folder_templates_list,
             commands::projects::folder_template_save,
-            commands::projects::folder_template_delete,
             commands::projects::folder_template_apply,
-            commands::projects::version_groups_list,
-            commands::projects::version_group_create,
-            commands::projects::version_group_rename,
-            commands::projects::version_group_delete,
-            commands::projects::version_member_add,
-            commands::projects::version_member_remove,
-            commands::projects::version_member_set_final,
-            commands::projects::deliveries_list,
-            commands::projects::delivery_create,
-            commands::projects::delivery_delete,
             commands::files::fs_list_dir,
-            commands::files::fs_dir_exists,
             commands::files::fs_create_dir,
             commands::files::fs_create_file,
             commands::files::fs_rename,
@@ -242,45 +201,28 @@ pub fn run() {
             commands::todos::todo_hard_delete,
             commands::todos::todo_file_add,
             commands::todos::todo_file_remove,
-            commands::notes::notes_list,
-            commands::notes::note_create,
-            commands::notes::note_update,
-            commands::notes::note_soft_delete,
-            commands::notes::note_restore,
-            commands::notes::note_hard_delete,
-            commands::library::library_list,
-            commands::library::library_create,
-            commands::library::library_update,
-            commands::library::library_soft_delete,
-            commands::library::library_restore,
-            commands::library::library_hard_delete,
-            commands::library::library_backlinks,
-            commands::knowledge::kb_list,
-            commands::knowledge::kb_get,
-            commands::knowledge::kb_create,
-            commands::knowledge::kb_update,
-            commands::knowledge::kb_soft_delete,
-            commands::knowledge::kb_restore,
-            commands::knowledge::kb_hard_delete,
-            commands::knowledge::kb_backlinks,
-            commands::knowledge::kb_save_attachment,
+            commands::archives::archives_list,
+            commands::archives::archive_create,
+            commands::archives::archive_update,
+            commands::archives::archive_soft_delete,
+            commands::archives::archive_restore,
+            commands::archives::archive_hard_delete,
             commands::canvas::canvas_load,
             commands::canvas::canvas_save,
-            commands::desk::desk_detect_channels,
-            commands::desk::desk_watch_channels,
-            commands::desk::desk_scan_channel,
-            commands::desk::desk_list,
-            commands::desk::desk_add_items,
-            commands::desk::desk_archive_item,
-            commands::desk::desk_update_status,
-            commands::desk::desk_delete_item,
-            commands::desk::desk_clear_placed,
-            commands::desk::desk_shell_status,
-            commands::desk::desk_shell_set,
-            commands::desk::desk_take_launch_paths,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Deskflow");
+        .build(tauri::generate_context!())
+        .expect("error while building Deskflow")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+            let _ = (app, event);
+        });
 }
 
 #[cfg(test)]
@@ -359,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn search_and_zip_delivery_work() {
+    fn search_and_zip_archive_listing_work() {
         let root = temp_dir("zip");
         let src_dir = root.join("src");
         fs::create_dir_all(src_dir.join("sub")).unwrap();
@@ -379,13 +321,17 @@ mod tests {
         assert_eq!(hits[0].name, "notes.txt");
 
         let zip_out = root.join("delivery.zip");
-        let manifest = fs_ops::create_delivery_package(
-            &[src_dir.to_string_lossy().to_string()],
-            &zip_out,
-            true,
-        )
-        .unwrap();
-        assert_eq!(manifest.len(), 2);
+        {
+            let file = fs::File::create(&zip_out).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("src/report.md", opts).unwrap();
+            zip.write_all(b"# Hello").unwrap();
+            zip.start_file("src/sub/notes.txt", opts).unwrap();
+            zip.write_all(b"world").unwrap();
+            zip.finish().unwrap();
+        }
         assert!(zip_out.is_file());
         assert!(fs::metadata(&zip_out).unwrap().len() > 0);
 
@@ -429,8 +375,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phase2_and_phase3_tables_crud_and_backlinks_work() {
-        let root = temp_dir("p23");
+    async fn core_tables_and_canvas_crud_work() {
+        let root = temp_dir("core");
         let db = DbState::init(root.join("cfg"), root.join("data")).await.unwrap();
         let pool = db.pool().await;
         let now = chrono::Utc::now().to_rfc3339();
@@ -447,26 +393,6 @@ mod tests {
         let tf_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM todo_files WHERE todo_id = 't1'").fetch_one(&pool).await.unwrap();
         assert_eq!(tf_cnt.0, 1);
 
-        // Quick note
-        sqlx::query("INSERT INTO quick_notes (id, project_id, title, content, created_at, updated_at) VALUES ('n1', 'proj-1', '随手记', '内容测试', ?, ?)")
-            .bind(&now).bind(&now).execute(&pool).await.unwrap();
-
-        // Library items + replaced_by
-        sqlx::query("INSERT INTO library_items (id, category, title, status, created_at, updated_at) VALUES ('lib-new', '规范', '新版标准', 'current', ?, ?)")
-            .bind(&now).bind(&now).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO library_items (id, category, title, status, replaced_by, created_at, updated_at) VALUES ('lib-old', '规范', '旧版标准', 'replaced', 'lib-new', ?, ?)")
-            .bind(&now).bind(&now).execute(&pool).await.unwrap();
-
-        // Knowledge doc + backlink to library item
-        sqlx::query("INSERT INTO knowledge_docs (id, project_id, title, content_json, plain_text, created_at, updated_at) VALUES ('kb1', 'proj-1', '设计说明', '{}', '引用新版标准', ?, ?)")
-            .bind(&now).bind(&now).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO knowledge_links (id, source_doc_id, target_type, target_id) VALUES ('lk1', 'kb1', 'library', 'lib-new')")
-            .execute(&pool).await.unwrap();
-        let bl: Vec<(String,)> = sqlx::query_as(
-            "SELECT d.title FROM knowledge_links l INNER JOIN knowledge_docs d ON d.id = l.source_doc_id WHERE l.target_type = 'library' AND l.target_id = 'lib-new' AND d.deleted_at IS NULL",
-        ).fetch_all(&pool).await.unwrap();
-        assert_eq!(bl, vec![("设计说明".to_string(),)]);
-
         // Canvas node & edge
         sqlx::query("INSERT INTO canvas_nodes (id, project_id, kind, x, y, data_json, updated_at) VALUES ('cn1', 'proj-1', 'note', 10.0, 20.0, '{\"title\":\"卡片A\"}', ?)")
             .bind(&now).execute(&pool).await.unwrap();
@@ -477,17 +403,146 @@ mod tests {
         let edge_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM canvas_edges WHERE project_id = 'proj-1'").fetch_one(&pool).await.unwrap();
         assert_eq!(edge_cnt.0, 1);
 
-        // Desk item
-        let incoming_file = root.join("inbox_doc.txt");
-        fs::write(&incoming_file, "inbox content").unwrap();
-        sqlx::query("INSERT INTO desk_items (id, path, name, size, source_kind, source_label, status, received_at) VALUES ('d1', ?, 'inbox_doc.txt', 13, 'download', '系统下载目录', 'new', ?)")
-            .bind(incoming_file.to_string_lossy().to_string()).bind(&now).execute(&pool).await.unwrap();
-        let dest_dir = root.join("archived");
+        // File move
+        let incoming_file = root.join("move_doc.txt");
+        fs::write(&incoming_file, "move content").unwrap();
+        let dest_dir = root.join("moved_dest");
         fs::create_dir_all(&dest_dir).unwrap();
         let moved = fs_ops::move_entries(&[incoming_file.to_string_lossy().to_string()], &dest_dir).unwrap();
         assert_eq!(moved.len(), 1);
-        assert!(dest_dir.join("inbox_doc.txt").is_file());
+        let dest_file = dest_dir.join("move_doc.txt");
+        assert!(dest_file.is_file());
+        // Moving into the same parent directory must be a no-op
+        let same_dir_moved =
+            fs_ops::move_entries(&[dest_file.to_string_lossy().to_string()], &dest_dir).unwrap();
+        assert!(same_dir_moved.is_empty());
+        assert!(dest_file.is_file());
+        assert!(!dest_dir.join("move_doc (2).txt").exists());
 
+        // folder_stats accurately reports hidden flag for dotfiles
+        let stats_dir = root.join("stats_dir");
+        fs::create_dir_all(&stats_dir).unwrap();
+        fs::write(stats_dir.join("visible.txt"), b"abc").unwrap();
+        fs::write(stats_dir.join(".env"), b"SECRET=1").unwrap();
+        let stats = fs_ops::folder_stats(&stats_dir).unwrap();
+        let vis_entry = stats.recent_files.iter().find(|e| e.name == "visible.txt").unwrap();
+        let env_entry = stats.recent_files.iter().find(|e| e.name == ".env").unwrap();
+        assert!(!vis_entry.is_hidden);
+        assert!(env_entry.is_hidden);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn migration_recovers_from_crlf_checksum_mismatch() {
+        let root = std::env::temp_dir().join(format!("deskflow-mig-{}", uuid::Uuid::new_v4()));
+        let cfg = root.join("cfg");
+        let data = root.join("data");
+        let state = DbState::init(cfg.clone(), data.clone()).await.unwrap();
+        let pool = state.pool().await;
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO projects (id, type_id, name, created_at, updated_at) VALUES ('p-keep', 'type-general', '保留项目', ?, ?)")
+            .bind(&now)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Simulate CRLF vs LF checksum mismatch recorded by a CI-built binary
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 1")
+            .bind(vec![0xAAu8; 48])
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        drop(state);
+
+        // Re-initializing must auto-reconcile checksum and keep existing data intact
+        let reopened = DbState::init(cfg, data).await.unwrap();
+        let reopened_pool = reopened.pool().await;
+        let name: (String,) = sqlx::query_as("SELECT name FROM projects WHERE id = 'p-keep'")
+            .fetch_one(&reopened_pool)
+            .await
+            .unwrap();
+        assert_eq!(name.0, "保留项目");
+        reopened_pool.close().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn archive_index_and_crud_work() {
+        let root = temp_dir("archives");
+        let cfg = root.join("cfg");
+        let data = root.join("data");
+        let state = DbState::init(cfg, data.clone()).await.unwrap();
+        let pool = state.pool().await;
+
+        let src_dir = root.join("src_proj").join("定稿素材");
+        fs::create_dir_all(src_dir.join("sub")).unwrap();
+        fs::write(src_dir.join("readme.md"), b"hello archive").unwrap();
+        fs::write(src_dir.join("sub").join("data.txt"), b"123456").unwrap();
+
+        let rec = commands::archives::create_archive_index(
+            &state,
+            commands::archives::CreateArchiveInput {
+                project_id: "proj-1".into(),
+                project_name: Some("测试项目".into()),
+                title: Some("定稿索引".into()),
+                note: Some("第一版归档说明".into()),
+                tags_json: Some("[\"定稿\"]".into()),
+                source_path: src_dir.to_string_lossy().to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Must be pure index: no disk copy folder created
+        assert!(!data.join("archives").exists());
+        assert_eq!(rec.source_path, rec.archive_path);
+        assert_eq!(rec.title, "定稿索引");
+        assert_eq!(rec.note, "第一版归档说明");
+        assert_eq!(rec.file_count, 2);
+        assert_eq!(rec.dir_count, 1);
+        assert_eq!(rec.total_bytes, 19);
+
+        // Soft delete + restore
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("UPDATE project_archives SET deleted_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&rec.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let active_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM project_archives WHERE deleted_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(active_cnt.0, 0);
+
+        sqlx::query("UPDATE project_archives SET deleted_at = NULL WHERE id = ?")
+            .bind(&rec.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let restored_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM project_archives WHERE deleted_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(restored_cnt.0, 1);
+
+        // Hard delete removes only DB record; original files remain intact
+        commands::archives::hard_delete_archive_index(&state, &rec.id)
+            .await
+            .unwrap();
+        let remaining_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM project_archives WHERE id = ?")
+            .bind(&rec.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining_cnt.0, 0);
+        assert!(src_dir.join("readme.md").is_file());
+        assert!(src_dir.join("sub").join("data.txt").is_file());
+
+        pool.close().await;
         let _ = fs::remove_dir_all(&root);
     }
 }

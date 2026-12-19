@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   ArrowUpDown,
   Bell,
@@ -30,6 +31,7 @@ import { useUiStore } from "@/stores/useUiStore";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { Dialog } from "@/components/ui/Dialog";
+import { LiquidTabs } from "@/components/ui/LiquidGlass";
 import { FileTypeIcon } from "@/components/FileTypeIcon";
 
 function fileNameOf(p: string) {
@@ -72,7 +74,15 @@ const PRIORITY_META: Record<number, { label: string; cls: string }> = {
 type SortKey = "title" | "priority" | "dueDate" | "updatedAt";
 type ExportRange = "done7" | "done30" | "doneAll" | "openAll";
 
-export function TodoBoard({ projectId, compact = false }: { projectId?: string; compact?: boolean }) {
+export function TodoBoard({
+  projectId,
+  initialProjectFilter,
+  compact = false,
+}: {
+  projectId?: string;
+  initialProjectFilter?: string;
+  compact?: boolean;
+}) {
   const {
     todos,
     createTodo,
@@ -88,8 +98,17 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
   const [viewMode, setViewMode] = useState<"list" | "table" | "calendar">("list");
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"open" | "all" | "done">("open");
-  const [projectFilter, setProjectFilter] = useState<string>(projectId ?? "all");
+  const [projectFilter, setProjectFilter] = useState<string>(
+    projectId ?? initialProjectFilter ?? "all"
+  );
   const [priorityFilter, setPriorityFilter] = useState<string>("all");
+
+  useEffect(() => {
+    if (!projectId) {
+      setProjectFilter(initialProjectFilter ?? "all");
+      if (initialProjectFilter) setQuickProjectId(initialProjectFilter);
+    }
+  }, [projectId, initialProjectFilter]);
 
   // Table sort state
   const [sortKey, setSortKey] = useState<SortKey>("dueDate");
@@ -412,8 +431,8 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
       <div
         key={t.id}
         className={cn(
-          "group flex flex-col gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2.5 transition-colors hover:border-[var(--border-strong)]",
-          t.done === 1 && "opacity-65"
+          "lg-card group flex flex-col gap-1.5 rounded-2xl px-3.5 py-2.5 transition-transform hover:-translate-y-[0.5px]",
+          t.done === 1 && "opacity-60"
         )}
       >
         <div className="flex items-start gap-2.5">
@@ -521,21 +540,21 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
+    <div className="flex h-full flex-col overflow-hidden">
       {/* Quick-add bar */}
-      <div className={cn("border-b border-[var(--border-subtle)]", compact ? "px-3 py-2.5" : "px-5 py-3")}>
-        <div className="flex flex-wrap items-center gap-2">
+      <div className={cn("border-b border-[var(--border-subtle)]", compact ? "px-3 py-2.5" : "px-6 py-3.5")}>
+        <div className="lg-card flex flex-wrap items-center gap-2 rounded-2xl p-2">
           <Input
             value={quickTitle}
             onChange={(e) => setQuickTitle(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && handleQuickAdd()}
             placeholder="快速添加待办事项，回车确认…"
-            className="min-w-[200px] flex-1"
+            className="min-w-[200px] flex-1 border-transparent bg-transparent focus:border-transparent"
           />
           <select
             value={quickPriority}
             onChange={(e) => setQuickPriority(Number(e.target.value))}
-            className="h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs outline-none focus:border-[var(--accent)]"
+            className="h-8 rounded-full border border-[var(--border-subtle)] bg-[var(--glass-surface)] px-2.5 text-xs outline-none backdrop-blur-sm focus:border-[var(--accent)]"
           >
             <option value={0}>低优先级</option>
             <option value={1}>普通</option>
@@ -547,13 +566,13 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
             value={quickDue}
             onChange={(e) => setQuickDue(e.target.value)}
             title="截止日期"
-            className="h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs outline-none focus:border-[var(--accent)]"
+            className="h-8 rounded-full border border-[var(--border-subtle)] bg-[var(--glass-surface)] px-2.5 text-xs outline-none backdrop-blur-sm focus:border-[var(--accent)]"
           />
           {!projectId && (
             <select
               value={quickProjectId}
               onChange={(e) => setQuickProjectId(e.target.value)}
-              className="h-8 max-w-[160px] rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs outline-none focus:border-[var(--accent)]"
+              className="h-8 max-w-[160px] rounded-full border border-[var(--border-subtle)] bg-[var(--glass-surface)] px-2.5 text-xs outline-none backdrop-blur-sm focus:border-[var(--accent)]"
             >
               <option value="">不关联项目</option>
               {projects.map((p) => (
@@ -570,33 +589,22 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
         </div>
 
         {/* Filters */}
-        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: "open", label: "未完成" },
-                { id: "all", label: "全部" },
-                { id: "done", label: "已完成" },
-              ] as const
-            ).map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => setStatusFilter(s.id)}
-                className={cn(
-                  "rounded-md px-2.5 py-1 text-xs cursor-pointer transition-colors",
-                  statusFilter === s.id
-                    ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                )}
-              >
-                {s.label}
-              </button>
-            ))}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <LiquidTabs<"open" | "all" | "done">
+              size="xs"
+              value={statusFilter}
+              onChange={setStatusFilter}
+              items={[
+                { value: "open", label: "未完成" },
+                { value: "all", label: "全部" },
+                { value: "done", label: "已完成" },
+              ]}
+            />
             <select
               value={priorityFilter}
               onChange={(e) => setPriorityFilter(e.target.value)}
-              className="h-7 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs outline-none"
+              className="h-7 rounded-full border border-[var(--border-subtle)] bg-[var(--glass-surface)] px-2.5 text-xs outline-none backdrop-blur-sm"
             >
               <option value="all">所有优先级</option>
               <option value="3">紧急</option>
@@ -608,7 +616,7 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
               <select
                 value={projectFilter}
                 onChange={(e) => setProjectFilter(e.target.value)}
-                className="h-7 max-w-[160px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs outline-none"
+                className="h-7 max-w-[160px] rounded-full border border-[var(--border-subtle)] bg-[var(--glass-surface)] px-2.5 text-xs outline-none backdrop-blur-sm"
               >
                 <option value="all">全部项目</option>
                 <option value="none">未关联项目</option>
@@ -623,65 +631,58 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               <Input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="筛选待办…"
-                className="h-7 w-36 pl-7 text-xs"
+                className="h-7 w-36 rounded-full bg-[var(--glass-surface)] pl-8 text-xs backdrop-blur-sm"
               />
             </div>
             <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setExportOpen(true)}>
               <FileDown className="size-3.5" />
               导出周报
             </Button>
-            <div className="flex items-center rounded-lg border border-[var(--border-subtle)] p-0.5">
-              <button
-                type="button"
-                onClick={() => setViewMode("list")}
-                className={cn(
-                  "flex items-center gap-1 rounded-md px-2 py-0.5 text-xs cursor-pointer",
-                  viewMode === "list"
-                    ? "bg-[var(--bg-muted)] font-medium text-[var(--text-primary)]"
-                    : "text-[var(--text-muted)]"
-                )}
-              >
-                <List className="size-3.5" />
-                列表
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("table")}
-                className={cn(
-                  "flex items-center gap-1 rounded-md px-2 py-0.5 text-xs cursor-pointer",
-                  viewMode === "table"
-                    ? "bg-[var(--bg-muted)] font-medium text-[var(--text-primary)]"
-                    : "text-[var(--text-muted)]"
-                )}
-              >
-                <Table2 className="size-3.5" />
-                表格
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("calendar")}
-                className={cn(
-                  "flex items-center gap-1 rounded-md px-2 py-0.5 text-xs cursor-pointer",
-                  viewMode === "calendar"
-                    ? "bg-[var(--bg-muted)] font-medium text-[var(--text-primary)]"
-                    : "text-[var(--text-muted)]"
-                )}
-              >
-                <Calendar className="size-3.5" />
-                日历
-              </button>
-            </div>
+            <LiquidTabs<"list" | "table" | "calendar">
+              size="xs"
+              value={viewMode}
+              onChange={setViewMode}
+              items={[
+                {
+                  value: "list",
+                  label: (
+                    <span className="inline-flex items-center gap-1">
+                      <List className="size-3" />
+                      列表
+                    </span>
+                  ),
+                },
+                {
+                  value: "table",
+                  label: (
+                    <span className="inline-flex items-center gap-1">
+                      <Table2 className="size-3" />
+                      表格
+                    </span>
+                  ),
+                },
+                {
+                  value: "calendar",
+                  label: (
+                    <span className="inline-flex items-center gap-1">
+                      <Calendar className="size-3" />
+                      日历
+                    </span>
+                  ),
+                },
+              ]}
+            />
           </div>
         </div>
       </div>
 
       {/* Content */}
-      <div className={cn("flex-1 overflow-y-auto", compact ? "p-3" : "p-5")}>
+      <div className={cn("flex-1 overflow-y-auto", compact ? "p-3" : "p-6")}>
         {viewMode === "list" &&
           (groups.length === 0 ? (
             <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 text-[var(--text-muted)]">
@@ -707,10 +708,11 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
           ))}
 
         {viewMode === "table" && (
-          <div className="mx-auto max-w-5xl overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+          <div className="lg-card mx-auto max-w-5xl rounded-2xl">
+            <div className="overflow-x-auto rounded-2xl">
             <table className="w-full border-collapse text-xs">
               <thead>
-                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-muted)]/60 text-left text-[var(--text-secondary)]">
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-muted)]/45 text-left text-[var(--text-secondary)]">
                   <th className="w-10 px-3 py-2 text-center">完成</th>
                   <th className="px-3 py-2">
                     <button
@@ -850,6 +852,7 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
                 )}
               </tbody>
             </table>
+            </div>
           </div>
         )}
 
@@ -894,11 +897,12 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
                 </Button>
               </div>
             </div>
-            <div className="grid grid-cols-7 gap-px overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--border-subtle)]">
+            <div className="lg-card rounded-2xl">
+              <div className="grid grid-cols-7 gap-px overflow-hidden rounded-2xl bg-[var(--border-subtle)]">
               {["日", "一", "二", "三", "四", "五", "六"].map((w) => (
                 <div
                   key={w}
-                  className="bg-[var(--bg-muted)] py-1.5 text-center text-[11px] font-medium text-[var(--text-secondary)]"
+                  className="bg-[var(--glass-surface-strong)] py-2 text-center text-[11px] font-medium text-[var(--text-secondary)]"
                 >
                   周{w}
                 </div>
@@ -913,8 +917,8 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
                     key={cell.dateStr}
                     onDoubleClick={() => setQuickDue(cell.dateStr)}
                     className={cn(
-                      "min-h-[92px] bg-[var(--bg-surface)] p-1.5",
-                      !cell.inMonth && "bg-[var(--bg-canvas)]/70 opacity-55"
+                      "min-h-[96px] bg-white/45 p-1.5 backdrop-blur-sm dark:bg-white/[0.025]",
+                      !cell.inMonth && "bg-white/20 opacity-50 dark:bg-transparent"
                     )}
                     title="双击将此日期设为上方快速添加截止日"
                   >
@@ -957,6 +961,7 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
                   </div>
                 );
               })}
+              </div>
             </div>
           </div>
         )}
@@ -991,31 +996,18 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
         }
       >
         <div className="flex flex-col gap-3">
-          <div className="flex flex-wrap gap-1.5">
-            {(
-              [
-                { id: "done7", label: "近 7 天已完成" },
-                { id: "done30", label: "近 30 天已完成" },
-                { id: "doneAll", label: "全部已完成" },
-                { id: "openAll", label: "全部未完成" },
-              ] as const
-            ).map((r) => (
-              <button
-                key={r.id}
-                type="button"
-                onClick={() => setExportRange(r.id)}
-                className={cn(
-                  "rounded-lg px-2.5 py-1 text-xs cursor-pointer",
-                  exportRange === r.id
-                    ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                    : "bg-[var(--bg-muted)] text-[var(--text-secondary)]"
-                )}
-              >
-                {r.label}
-              </button>
-            ))}
-          </div>
-          <pre className="max-h-[48vh] overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">
+          <LiquidTabs<ExportRange>
+            size="xs"
+            value={exportRange}
+            onChange={setExportRange}
+            items={[
+              { value: "done7", label: "近 7 天已完成" },
+              { value: "done30", label: "近 30 天已完成" },
+              { value: "doneAll", label: "全部已完成" },
+              { value: "openAll", label: "全部未完成" },
+            ]}
+          />
+          <pre className="max-h-[48vh] overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/45 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">
             {exportMarkdown}
           </pre>
         </div>
@@ -1144,7 +1136,11 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
                     >
                       <button
                         type="button"
-                        onClick={() => previewFile(f.filePath, editProjectId || null)}
+                        onClick={() => {
+                          const targetPid = editProjectId || null;
+                          setEditing(null);
+                          previewFile(f.filePath, targetPid);
+                        }}
                         className="flex min-w-0 items-center gap-1.5 text-left hover:text-[var(--accent)] cursor-pointer"
                       >
                         <FileTypeIcon ext={extOf(f.filePath)} className="size-3.5 shrink-0" />
@@ -1170,19 +1166,21 @@ export function TodoBoard({ projectId, compact = false }: { projectId?: string; 
 }
 
 export function TodosPage() {
+  const [searchParams] = useSearchParams();
+  const projectParam = searchParams.get("project") ?? undefined;
   const todos = useTodoStore((s) => s.todos);
   const openCount = todos.filter((t) => t.done === 0).length;
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
-        <h1 className="text-[17px] font-semibold">待办事项</h1>
-        <p className="text-xs text-[var(--text-muted)]">
+      <div className="border-b border-[var(--border-subtle)] px-6 py-4">
+        <h1 className="text-[20px] font-semibold tracking-tight">待办事项</h1>
+        <p className="mt-0.5 text-[13px] text-[var(--text-muted)]">
           当前共 {openCount} 项未完成，支持清单 / 表格 / 月历三视图、文件关联、周报导出与本地提醒。
         </p>
       </div>
       <div className="min-h-0 flex-1">
-        <TodoBoard />
+        <TodoBoard initialProjectFilter={projectParam} />
       </div>
     </div>
   );

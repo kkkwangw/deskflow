@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
 
 use crate::error::{AppError, AppResult};
 use crate::fs_ops::{
@@ -16,11 +17,6 @@ pub async fn fs_list_dir(path: String, include_hidden: Option<bool>) -> AppResul
     tokio::task::spawn_blocking(move || fs_ops::list_dir(Path::new(path.trim()), show_hidden))
         .await
         .map_err(|e| AppError::Other(e.to_string()))?
-}
-
-#[tauri::command]
-pub async fn fs_dir_exists(path: String) -> AppResult<bool> {
-    Ok(Path::new(path.trim()).is_dir())
 }
 
 #[tauri::command]
@@ -72,12 +68,14 @@ pub async fn fs_trash(paths: Vec<String>, permanent: Option<bool>) -> AppResult<
 }
 
 #[tauri::command]
-pub async fn fs_open(path: String) -> AppResult<()> {
+pub async fn fs_open(app: AppHandle, path: String) -> AppResult<()> {
     let target = Path::new(path.trim());
     if !target.exists() {
         return Err(AppError::NotFound("要打开的文件或目录不存在".into()));
     }
-    platform::open_with_default_app(target)
+    app.opener()
+        .open_path(target.to_string_lossy(), None::<&str>)
+        .map_err(|e| AppError::Other(format!("无法打开文件: {e}")))
 }
 
 #[tauri::command]

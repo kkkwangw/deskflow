@@ -1,4 +1,4 @@
-import { useState, useRef } from "react";
+import { useEffect, useState, useRef } from "react";
 import { Check, Crop, Download, RotateCw, X, ZoomIn, ZoomOut } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { toast } from "sonner";
@@ -20,6 +20,14 @@ export function ImagePreviewer({ path, name }: { path: string; name: string }) {
   const imgRef = useRef<HTMLImageElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const dragStart = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    setZoom(1);
+    setRotate(0);
+    setCropMode(false);
+    setCropRect(null);
+    dragStart.current = null;
+  }, [path]);
 
   const src = convertFileSrc(path);
 

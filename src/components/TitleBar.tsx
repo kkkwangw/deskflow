@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
+import { useLocation } from "react-router-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Minus, Moon, Search, Square, Copy, Sun, X, PanelLeft } from "lucide-react";
+import { Copy, Minus, Square, X } from "lucide-react";
 import { useUiStore } from "@/stores/useUiStore";
+import { useProjectStore } from "@/stores/useProjectStore";
 
 export function TitleBar() {
-  const { theme, setTheme, platformOs, toggleSidebar, setCommandPaletteOpen } = useUiStore();
+  const { platformOs } = useUiStore();
+  const projects = useProjectStore((s) => s.projects);
+  const { pathname } = useLocation();
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -19,15 +23,21 @@ export function TitleBar() {
   }, []);
 
   const isMac = platformOs === "macos";
-  const isDarkNow =
-    theme === "dark" ||
-    (theme === "system" &&
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-color-scheme: dark)").matches);
 
-  const cycleTheme = () => {
-    setTheme(isDarkNow ? "light" : "dark");
-  };
+  const breadcrumb = (() => {
+    if (pathname === "/") return "工作台";
+    if (pathname === "/projects") return "项目";
+    if (pathname.startsWith("/projects/")) {
+      const pid = pathname.split("/")[2];
+      const p = projects.find((x) => x.id === pid);
+      return p ? `项目 › ${p.name}` : "项目详情";
+    }
+    if (pathname.startsWith("/todos")) return "待办";
+    if (pathname.startsWith("/archives")) return "归档";
+    if (pathname.startsWith("/trash")) return "回收站";
+    if (pathname.startsWith("/settings")) return "设置";
+    return "Deskflow";
+  })();
 
   const handleMinimize = () => getCurrentWindow().minimize().catch(() => {});
   const handleToggleMax = () => getCurrentWindow().toggleMaximize().catch(() => {});
@@ -36,11 +46,11 @@ export function TitleBar() {
   return (
     <header
       data-tauri-drag-region
-      className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5"
+      className="flex h-9 shrink-0 items-center justify-between px-3 select-none"
     >
-      <div className="flex items-center gap-2" data-tauri-drag-region>
+      <div className="flex items-center gap-2.5" data-tauri-drag-region>
         {isMac && (
-          <div className="mr-2 flex items-center gap-1.5 pl-1">
+          <div className="mr-1 flex items-center gap-1.5">
             <button
               type="button"
               title="关闭"
@@ -61,81 +71,42 @@ export function TitleBar() {
             />
           </div>
         )}
-
-        <button
-          type="button"
-          title="折叠/展开侧边栏"
-          onClick={toggleSidebar}
-          className="flex size-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+        <span
+          data-tauri-drag-region
+          className="text-[12.5px] font-medium text-[var(--text-secondary)]"
         >
-          <PanelLeft className="size-4" />
-        </button>
-
-        <div className="flex items-center gap-1.5 px-1" data-tauri-drag-region>
-          <span className="flex size-5 items-center justify-center rounded bg-[var(--accent)] text-[11px] font-bold text-white">
-            D
-          </span>
-          <span className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
-            Deskflow
-          </span>
-        </div>
-      </div>
-
-      {/* Center Command Search Pill */}
-      <button
-        type="button"
-        onClick={() => setCommandPaletteOpen(true)}
-        className="flex h-7 w-full max-w-sm items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)] cursor-pointer transition-colors"
-      >
-        <span className="flex items-center gap-1.5">
-          <Search className="size-3.5" />
-          <span>搜索项目、文件或执行命令…</span>
+          {breadcrumb}
         </span>
-        <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] font-mono">
-          {isMac ? "⌘K" : "Ctrl+K"}
-        </kbd>
-      </button>
-
-      {/* Right actions */}
-      <div className="flex items-center gap-1">
-        <button
-          type="button"
-          title={isDarkNow ? "切换到浅色外观" : "切换到深色外观"}
-          onClick={cycleTheme}
-          className="flex size-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-        >
-          {isDarkNow ? <Sun className="size-4" /> : <Moon className="size-4" />}
-        </button>
-
-        {!isMac && (
-          <div className="ml-1 flex items-center">
-            <button
-              type="button"
-              title="最小化"
-              onClick={handleMinimize}
-              className="flex h-8 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              <Minus className="size-3.5" />
-            </button>
-            <button
-              type="button"
-              title={maximized ? "还原" : "最大化"}
-              onClick={handleToggleMax}
-              className="flex h-8 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              {maximized ? <Copy className="size-3" /> : <Square className="size-3" />}
-            </button>
-            <button
-              type="button"
-              title="关闭"
-              onClick={handleClose}
-              className="flex h-8 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-red-500 hover:text-white cursor-pointer"
-            >
-              <X className="size-4" />
-            </button>
-          </div>
-        )}
       </div>
+
+      {!isMac && (
+        <div className="flex items-center">
+          <button
+            type="button"
+            title="最小化"
+            onClick={handleMinimize}
+            className="flex h-7 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            <Minus className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            title={maximized ? "还原" : "最大化"}
+            onClick={handleToggleMax}
+            className="flex h-7 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            {maximized ? <Copy className="size-3" /> : <Square className="size-3" />}
+          </button>
+          <button
+            type="button"
+            title="关闭"
+            onClick={handleClose}
+            className="flex h-7 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-red-500 hover:text-white cursor-pointer"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
+      )}
     </header>
   );
 }

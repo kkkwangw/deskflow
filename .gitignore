@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+dist-ssr/
+
+# Rust / Tauri build artifacts
+target/
+src-tauri/target/
+src-tauri/WixTools/
+
+# Local SQLite database & runtime files
+*.db
+*.db-wal
+*.db-shm
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.local
+.vscode/
+.idea/

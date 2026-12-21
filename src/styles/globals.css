@@ -375,6 +375,57 @@
   opacity: 0;
 }
 
+/* Canvas mouse interaction cursors & Liquid Glass marquee selection */
+.df-canvas-select .react-flow__pane,
+.df-canvas-select .react-flow__pane.selection,
+.df-canvas-select .react-flow__pane.selection::before {
+  cursor: default;
+}
+
+.df-canvas-space-hand .react-flow__pane,
+.df-canvas-space-hand .react-flow__pane.selection,
+.df-canvas-space-hand .react-flow__pane.selection::before {
+  cursor: grab !important;
+}
+
+.df-canvas-space-hand .react-flow__node {
+  pointer-events: none !important;
+  cursor: grab !important;
+}
+
+.df-canvas-panning .react-flow__pane,
+.df-canvas-panning .react-flow__pane.selection,
+.df-canvas-panning .react-flow__pane.selection::before,
+.df-canvas-panning .react-flow__node,
+.df-canvas-panning .react-flow__nodesselection-rect,
+.df-canvas-space-hand .react-flow__pane:active,
+.df-canvas-space-hand .react-flow__pane.selection:active {
+  cursor: grabbing !important;
+}
+
+.react-flow__selection {
+  background: rgba(79, 95, 245, 0.1) !important;
+  border: 1.5px solid rgba(79, 95, 245, 0.65) !important;
+  border-radius: 10px;
+}
+
+.dark .react-flow__selection {
+  background: rgba(109, 123, 255, 0.16) !important;
+  border-color: rgba(129, 140, 248, 0.72) !important;
+}
+
+.react-flow__nodesselection-rect {
+  pointer-events: none !important;
+  background: rgba(79, 95, 245, 0.05) !important;
+  border: 1.5px dashed rgba(79, 95, 245, 0.55) !important;
+  border-radius: 14px;
+}
+
+.dark .react-flow__nodesselection-rect {
+  background: rgba(109, 123, 255, 0.08) !important;
+  border-color: rgba(129, 140, 248, 0.6) !important;
+}
+
 /* Clean React Flow overrides: no ugly exposed purple dots */
 .react-flow__node {
   background: transparent !important;

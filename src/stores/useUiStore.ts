@@ -4,6 +4,7 @@ import { ipc, type FsEntry } from "@/lib/ipc";
 
 export type ThemeMode = "light" | "dark" | "system";
 export type CanvasEdgeStyle = "bezier" | "step";
+export type CanvasMouseMode = "select" | "pan";
 
 export interface PreviewTarget {
   name: string;
@@ -17,6 +18,7 @@ export interface PreviewTarget {
 
 const THEME_STORAGE_KEY = "deskflow:theme";
 const EDGE_STYLE_STORAGE_KEY = "deskflow:canvasEdgeStyle";
+const CANVAS_MOUSE_MODE_STORAGE_KEY = "deskflow:canvasMouseMode";
 const UI_SCALE_STORAGE_KEY = "deskflow:uiScale";
 export const DEFAULT_UI_SCALE = 1.1;
 
@@ -61,6 +63,16 @@ function loadStoredEdgeStyle(): CanvasEdgeStyle {
   return "bezier";
 }
 
+function loadStoredCanvasMouseMode(): CanvasMouseMode {
+  try {
+    const v = localStorage.getItem(CANVAS_MOUSE_MODE_STORAGE_KEY);
+    if (v === "select" || v === "pan") return v;
+  } catch {
+    // ignore
+  }
+  return "select";
+}
+
 function applyThemeClass(mode: ThemeMode) {
   const prefersDark =
     typeof window !== "undefined" &&
@@ -90,9 +102,11 @@ interface UiState {
   previewFullscreen: boolean;
   closeToTray: boolean;
   canvasEdgeStyle: CanvasEdgeStyle;
+  canvasMouseMode: CanvasMouseMode;
   setTheme: (mode: ThemeMode) => void;
   setUiScale: (scale: number) => void;
   setCanvasEdgeStyle: (style: CanvasEdgeStyle) => void;
+  setCanvasMouseMode: (mode: CanvasMouseMode) => void;
   initPlatformAndTheme: () => Promise<void>;
   setSidebarCollapsed: (v: boolean) => void;
   toggleSidebar: () => void;
@@ -115,6 +129,7 @@ export const useUiStore = create<UiState>((set) => ({
   previewFullscreen: false,
   closeToTray: false,
   canvasEdgeStyle: loadStoredEdgeStyle(),
+  canvasMouseMode: loadStoredCanvasMouseMode(),
 
   setUiScale: (scale) => {
     const clamped = clampUiScale(scale);
@@ -135,6 +150,16 @@ export const useUiStore = create<UiState>((set) => ({
       // ignore
     }
     set({ canvasEdgeStyle: style });
+  },
+
+  setCanvasMouseMode: (mode) => {
+    try {
+      localStorage.setItem(CANVAS_MOUSE_MODE_STORAGE_KEY, mode);
+    } catch {
+      // ignore
+    }
+    set({ canvasMouseMode: mode });
+    ipc.settingsSet("canvas.mouseMode", mode).catch(() => {});
   },
 
   setTheme: (mode) => {
@@ -159,6 +184,13 @@ export const useUiStore = create<UiState>((set) => ({
     const hasLocalScale = (() => {
       try {
         return localStorage.getItem(UI_SCALE_STORAGE_KEY) !== null;
+      } catch {
+        return false;
+      }
+    })();
+    const hasLocalCanvasMouseMode = (() => {
+      try {
+        return localStorage.getItem(CANVAS_MOUSE_MODE_STORAGE_KEY) !== null;
       } catch {
         return false;
       }
@@ -202,6 +234,13 @@ export const useUiStore = create<UiState>((set) => ({
         }
       }
 
+      if (!hasLocalCanvasMouseMode) {
+        const savedMode = settings["canvas.mouseMode"];
+        if (savedMode === "select" || savedMode === "pan") {
+          patch.canvasMouseMode = savedMode;
+        }
+      }
+
       set(patch);
     } catch {
       // fallback in browser preview
@@ -235,7 +274,17 @@ export const useUiStore = create<UiState>((set) => ({
   refreshDesktopSettings: async () => {
     try {
       const settings = await ipc.settingsGetAll();
-      set({ closeToTray: settings["desktop.closeToTray"] === true });
+      const patch: Partial<UiState> = { closeToTray: settings["desktop.closeToTray"] === true };
+      const savedMode = settings["canvas.mouseMode"];
+      if (savedMode === "select" || savedMode === "pan") {
+        try {
+          localStorage.setItem(CANVAS_MOUSE_MODE_STORAGE_KEY, savedMode);
+        } catch {
+          // ignore
+        }
+        patch.canvasMouseMode = savedMode;
+      }
+      set(patch);
     } catch {
       // ignore
     }

@@ -19,15 +19,26 @@ export function MoveToFolderDialog({
   open,
   onClose,
   item,
+  items,
   roots,
   onMoved,
 }: {
   open: boolean;
   onClose: () => void;
-  item: MoveTargetItem | null;
+  item?: MoveTargetItem | null;
+  items?: MoveTargetItem[];
   roots: { path: string; label: string }[];
-  onMoved?: (movedPaths: string[], originalDir: string, destDir: string) => void;
+  onMoved?: (
+    movedPaths: string[],
+    originalDir: string,
+    destDir: string,
+    movedSources: MoveTargetItem[]
+  ) => void;
 }) {
+  const targetItems = useMemo(
+    () => (items && items.length > 0 ? items : item ? [item] : []),
+    [items, item]
+  );
   const isHiddenByRule = useFileStore((s) => s.isHiddenByRule);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [childrenMap, setChildrenMap] = useState<Record<string, FsEntry[]>>({});
@@ -62,52 +73,65 @@ export function MoveToFolderDialog({
   rootsRef.current = roots;
   const loadSubDirsRef = useRef(loadSubDirs);
   loadSubDirsRef.current = loadSubDirs;
+  const targetItemsRef = useRef(targetItems);
+  targetItemsRef.current = targetItems;
   const rootsKey = useMemo(() => roots.map((r) => r.path).join("\n"), [roots]);
-  const itemPath = item?.path ?? "";
+  const itemKey = useMemo(() => targetItems.map((it) => it.path).join("\n"), [targetItems]);
 
   useEffect(() => {
-    if (!open || !itemPath) return;
+    if (!open || !itemKey) return;
     const currentRoots = rootsRef.current;
+    const currentItems = targetItemsRef.current;
     setFilterQuery("");
     setCreatingSub(false);
     setNewSubName("");
     setChildrenMap({});
     const initialExpanded = new Set(currentRoots.map((r) => normalizePath(r.path)));
     setExpanded(initialExpanded);
-    const parent = dirname(itemPath);
-    const firstValid =
-      currentRoots.find((r) => normalizePath(r.path) !== normalizePath(parent)) ?? currentRoots[0];
+    const isValidRoot = (rootPath: string) => {
+      const normRoot = normalizePath(rootPath);
+      const hitsSelf = currentItems.some(
+        (it) => it.isDir && (normRoot === normalizePath(it.path) || normRoot.startsWith(`${normalizePath(it.path)}/`))
+      );
+      if (hitsSelf) return false;
+      const allInRoot =
+        currentItems.length > 0 &&
+        currentItems.every((it) => normalizePath(dirname(it.path)) === normRoot);
+      return !allInRoot;
+    };
+    const firstValid = currentRoots.find((r) => isValidRoot(r.path)) ?? currentRoots[0];
     setSelectedDir(firstValid?.path ?? "");
     for (const r of currentRoots) {
       loadSubDirsRef.current(r.path);
     }
-  }, [open, itemPath, rootsKey]);
-
-  const normSrc = useMemo(() => (item ? normalizePath(item.path) : ""), [item]);
-  const normSrcParent = useMemo(() => (item ? normalizePath(dirname(item.path)) : ""), [item]);
+  }, [open, itemKey, rootsKey]);
 
   const isSelfBranch = useCallback(
     (dirPath: string): boolean => {
-      if (!item?.isDir) return false;
+      if (targetItems.length === 0) return false;
       const normDir = normalizePath(dirPath);
-      return normDir === normSrc || normDir.startsWith(`${normSrc}/`);
+      return targetItems.some((it) => {
+        if (!it.isDir) return false;
+        const normSrc = normalizePath(it.path);
+        return normDir === normSrc || normDir.startsWith(`${normSrc}/`);
+      });
     },
-    [item, normSrc]
+    [targetItems]
   );
 
   const getDisabledReason = useCallback(
     (dirPath: string): string | null => {
-      if (!item) return null;
+      if (targetItems.length === 0) return null;
       const normDir = normalizePath(dirPath);
-      if (item.isDir && (normDir === normSrc || normDir.startsWith(`${normSrc}/`))) {
+      if (isSelfBranch(dirPath)) {
         return "不能移入自身";
       }
-      if (normDir === normSrcParent) {
+      if (targetItems.every((it) => normalizePath(dirname(it.path)) === normDir)) {
         return "当前所在";
       }
       return null;
     },
-    [item, normSrc, normSrcParent]
+    [targetItems, isSelfBranch]
   );
 
   const toggleExpand = (dirPath: string) => {
@@ -148,21 +172,58 @@ export function MoveToFolderDialog({
   };
 
   const handleConfirmMove = async () => {
-    if (!item || !selectedDir || busyRef.current) return;
+    if (targetItems.length === 0 || !selectedDir || busyRef.current) return;
     if (getDisabledReason(selectedDir)) {
       toast.error("请选择有效的目标目录");
+      return;
+    }
+    const normDest = normalizePath(selectedDir);
+    const movableItems = targetItems.filter((it) => normalizePath(dirname(it.path)) !== normDest);
+    if (movableItems.length === 0) {
+      toast.info("所选项目均已在目标目录中");
       return;
     }
     busyRef.current = true;
     setBusy(true);
     try {
-      const originalDir = dirname(item.path);
-      const moved = await ipc.fsMove([item.path], selectedDir);
-      toast.success(`已将「${item.name}」移入「${basename(selectedDir)}」`);
-      onMoved?.(moved, originalDir, selectedDir);
-      onClose();
-    } catch (e) {
-      toast.error(`移动失败：${String(e)}`);
+      const actualMoved: string[] = [];
+      const actualSources: MoveTargetItem[] = [];
+      const errors: string[] = [];
+      // Move individually so every returned destination path maps 1:1 to its source
+      // even if an item is skipped, renamed, or locked on Windows.
+      for (const src of movableItems) {
+        try {
+          const moved = await ipc.fsMove([src.path], selectedDir);
+          if (moved[0]) {
+            actualMoved.push(moved[0]);
+            actualSources.push(src);
+          }
+        } catch (err) {
+          errors.push(`${src.name}: ${String(err)}`);
+        }
+      }
+
+      if (actualMoved.length > 0) {
+        const originalDir = dirname(actualSources[0].path);
+        onMoved?.(actualMoved, originalDir, selectedDir, actualSources);
+      }
+
+      if (errors.length > 0) {
+        toast.error(
+          actualMoved.length > 0
+            ? `已移动 ${actualMoved.length} 项，${errors.length} 项失败：${errors[0]}`
+            : `移动失败：${errors[0]}`
+        );
+      } else if (actualMoved.length === 0) {
+        toast.info("没有需要移动的项目");
+      } else {
+        toast.success(
+          actualMoved.length === 1
+            ? `已将「${actualSources[0].name}」移入「${basename(selectedDir)}」`
+            : `已将 ${actualMoved.length} 个项目移入「${basename(selectedDir)}」`
+        );
+      }
+      if (actualMoved.length > 0 || errors.length === 0) onClose();
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -254,13 +315,20 @@ export function MoveToFolderDialog({
     );
   };
 
-  const canConfirm = !!item && !!selectedDir && !getDisabledReason(selectedDir) && !busy;
+  const canConfirm = targetItems.length > 0 && !!selectedDir && !getDisabledReason(selectedDir) && !busy;
+
+  const dialogTitle =
+    targetItems.length > 1
+      ? `批量移动 ${targetItems.length} 个项目到…`
+      : targetItems.length === 1
+      ? `移动「${targetItems[0].name}」到…`
+      : "移动到";
 
   return (
     <Dialog
-      open={open && !!item}
+      open={open && targetItems.length > 0}
       onClose={busy ? () => {} : onClose}
-      title={item ? `移动「${item.name}」到…` : "移动到"}
+      title={dialogTitle}
       maxWidth="max-w-lg"
       footer={
         <div className="flex w-full items-center justify-between gap-2">

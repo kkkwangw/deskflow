@@ -11,6 +11,7 @@ import {
   Position,
   ReactFlow,
   ReactFlowProvider,
+  SelectionMode,
   addEdge,
   getBezierPath,
   getSmoothStepPath,
@@ -46,11 +47,13 @@ import {
   FolderTree,
   FoldVertical,
   GripHorizontal,
+  Hand,
   Info,
   LayoutGrid,
   Map as MapIcon,
   Maximize2,
   Minus,
+  MousePointer2,
   Palette,
   Pin,
   Plus,
@@ -58,6 +61,7 @@ import {
   StickyNote,
   Trash2,
   UnfoldVertical,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -75,6 +79,7 @@ import { basename, dirname, formatBytes, formatRelativeTime, normalizePath, safe
 import { useFileStore } from "@/stores/useFileStore";
 import { useProjectStore } from "@/stores/useProjectStore";
 import { useTodoStore } from "@/stores/useTodoStore";
+import { useArchiveStore } from "@/stores/useArchiveStore";
 import { useUiStore, type CanvasEdgeStyle } from "@/stores/useUiStore";
 import { Button } from "@/components/ui/Button";
 import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
@@ -214,6 +219,31 @@ function legacyDiskId(isDir: boolean, rawPath: string): string {
 
 function scopedDiskId(projectId: string, isDir: boolean, rawPath: string): string {
   return `${isDir ? "dir" : "file"}:${projectId}::${normalizePath(rawPath)}`;
+}
+
+function nodeToFsEntry(node: Node<CanvasNodeData>): FsEntry | null {
+  const path = node.data.filePath;
+  if (!path || (node.type !== "folder" && node.type !== "file")) return null;
+  return {
+    name: node.data.title || basename(path),
+    path,
+    isDir: node.type === "folder",
+    size: node.data.size ?? 0,
+    modified: node.data.modified ?? null,
+    ext: node.data.ext ?? extOf(path),
+    isHidden: false,
+  };
+}
+
+function filterTopLevelDiskNodes(diskNodes: Node<CanvasNodeData>[]): Node<CanvasNodeData>[] {
+  const folderPrefixes = diskNodes
+    .filter((n) => n.type === "folder" && n.data.filePath)
+    .map((n) => `${normalizePath(n.data.filePath!)}/`);
+  return diskNodes.filter((n) => {
+    if (!n.data.filePath) return false;
+    const norm = normalizePath(n.data.filePath);
+    return !folderPrefixes.some((prefix) => norm.startsWith(prefix));
+  });
 }
 
 /* ---------- Custom Mind-Map Nodes ---------- */
@@ -656,8 +686,8 @@ function FileTreeNode({ id, data, selected }: NodeProps<Node<CanvasNodeData>>) {
 
   return (
     <div
-      onClick={() => {
-        if (placingNote) return;
+      onClick={(e) => {
+        if (placingNote || e.shiftKey || e.metaKey || e.ctrlKey) return;
         data.onPreviewNode?.(entryObj);
       }}
       onDoubleClick={() => path && ipc.fsOpen(path).catch((e) => toast.error(String(e)))}
@@ -976,6 +1006,8 @@ function CanvasInner({
   const platformOs = useUiStore((s) => s.platformOs);
   const canvasEdgeStyle = useUiStore((s) => s.canvasEdgeStyle);
   const setCanvasEdgeStyle = useUiStore((s) => s.setCanvasEdgeStyle);
+  const canvasMouseMode = useUiStore((s) => s.canvasMouseMode);
+  const setCanvasMouseMode = useUiStore((s) => s.setCanvasMouseMode);
   const { templates, saveTemplate } = useProjectStore();
   const createTodo = useTodoStore((s) => s.createTodo);
 
@@ -995,16 +1027,23 @@ function CanvasInner({
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
     y: number;
-    kind: "folder" | "file" | "pane";
+    kind: "folder" | "file" | "pane" | "batch";
     nodeId?: string;
     entry?: FsEntry;
     tintIdx?: number;
     pinned?: boolean;
     nodeNote?: string;
     expanded?: boolean;
+    batchNodes?: Node<CanvasNodeData>[];
   } | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<ArchiveTarget | null>(null);
-  const [moveTarget, setMoveTarget] = useState<MoveTargetItem | null>(null);
+  const [batchArchiveTargets, setBatchArchiveTargets] = useState<FsEntry[]>([]);
+  const [batchArchiveNote, setBatchArchiveNote] = useState("");
+  const [batchArchiveTags, setBatchArchiveTags] = useState("");
+  const [batchArchiveBusy, setBatchArchiveBusy] = useState(false);
+  const [moveTargets, setMoveTargets] = useState<MoveTargetItem[]>([]);
+  const [middlePanning, setMiddlePanning] = useState(false);
+  const [spacePanning, setSpacePanning] = useState(false);
   const [placingNote, setPlacingNote] = useState(false);
   const [ctrlDropTargetId, setCtrlDropTargetId] = useState<string | null>(null);
   const [ctrlDragLabel, setCtrlDragLabel] = useState<string | null>(null);
@@ -1037,6 +1076,11 @@ function CanvasInner({
   const savedNodesMapRef = useRef<Map<string, SaveCanvasNodeInput>>(new Map());
   const savedEdgesMapRef = useRef<Map<string, SaveCanvasEdgeInput>>(new Map());
   const ctrlHeldRef = useRef(false);
+  const middlePanningRef = useRef(false);
+  const leftMouseDownRef = useRef(false);
+  const spaceHeldRef = useRef(false);
+  const spacePanningRef = useRef(false);
+  const spaceDidPanRef = useRef(false);
   const ctrlDropTargetIdRef = useRef<string | null>(null);
   const dragMoveRef = useRef<{
     nodeId: string;
@@ -1354,34 +1398,41 @@ function CanvasInner({
     [setNodes]
   );
 
-  const remapDiskNodeMetadata = useCallback(
-    async (isDir: boolean, oldPath: string, newPath: string) => {
-      const oldNorm = normalizePath(oldPath);
-      const newNorm = normalizePath(newPath);
-      if (!oldNorm || !newNorm || oldNorm === newNorm) return;
+  const remapDiskNodesMetadata = useCallback(
+    async (moves: { isDir: boolean; oldPath: string; newPath: string }[]) => {
+      const normalizedMoves = moves
+        .map((m) => ({
+          isDir: m.isDir,
+          oldNorm: normalizePath(m.oldPath),
+          newNorm: normalizePath(m.newPath),
+          exactOldScoped: scopedDiskId(projectId, m.isDir, m.oldPath),
+          exactOldLegacy: legacyDiskId(m.isDir, m.oldPath),
+          exactNewScoped: scopedDiskId(projectId, m.isDir, m.newPath),
+          scopedDirPrefix: `dir:${projectId}::${normalizePath(m.oldPath)}/`,
+          scopedFilePrefix: `file:${projectId}::${normalizePath(m.oldPath)}/`,
+          legacyDirPrefix: `dir:${normalizePath(m.oldPath)}/`,
+          legacyFilePrefix: `file:${normalizePath(m.oldPath)}/`,
+        }))
+        .filter((m) => m.oldNorm && m.newNorm && m.oldNorm !== m.newNorm);
 
-      const exactOldScoped = scopedDiskId(projectId, isDir, oldPath);
-      const exactOldLegacy = legacyDiskId(isDir, oldPath);
-      const exactNewScoped = scopedDiskId(projectId, isDir, newPath);
-      const scopedDirPrefix = `dir:${projectId}::${oldNorm}/`;
-      const scopedFilePrefix = `file:${projectId}::${oldNorm}/`;
-      const legacyDirPrefix = `dir:${oldNorm}/`;
-      const legacyFilePrefix = `file:${oldNorm}/`;
+      if (normalizedMoves.length === 0) return;
 
       const remapId = (id: string): string => {
-        if (id === exactOldScoped || id === exactOldLegacy) return exactNewScoped;
-        if (isDir) {
-          if (id.startsWith(scopedDirPrefix)) {
-            return `dir:${projectId}::${newNorm}/${id.slice(scopedDirPrefix.length)}`;
-          }
-          if (id.startsWith(scopedFilePrefix)) {
-            return `file:${projectId}::${newNorm}/${id.slice(scopedFilePrefix.length)}`;
-          }
-          if (id.startsWith(legacyDirPrefix)) {
-            return `dir:${projectId}::${newNorm}/${id.slice(legacyDirPrefix.length)}`;
-          }
-          if (id.startsWith(legacyFilePrefix)) {
-            return `file:${projectId}::${newNorm}/${id.slice(legacyFilePrefix.length)}`;
+        for (const m of normalizedMoves) {
+          if (id === m.exactOldScoped || id === m.exactOldLegacy) return m.exactNewScoped;
+          if (m.isDir) {
+            if (id.startsWith(m.scopedDirPrefix)) {
+              return `dir:${projectId}::${m.newNorm}/${id.slice(m.scopedDirPrefix.length)}`;
+            }
+            if (id.startsWith(m.scopedFilePrefix)) {
+              return `file:${projectId}::${m.newNorm}/${id.slice(m.scopedFilePrefix.length)}`;
+            }
+            if (id.startsWith(m.legacyDirPrefix)) {
+              return `dir:${projectId}::${m.newNorm}/${id.slice(m.legacyDirPrefix.length)}`;
+            }
+            if (id.startsWith(m.legacyFilePrefix)) {
+              return `file:${projectId}::${m.newNorm}/${id.slice(m.legacyFilePrefix.length)}`;
+            }
           }
         }
         return id;
@@ -1425,20 +1476,25 @@ function CanvasInner({
       nodesRef.current = nextLiveNodes;
       edgesRef.current = nextLiveEdges;
 
-      if (isDir) {
+      const dirMoves = normalizedMoves.filter((m) => m.isDir);
+      if (dirMoves.length > 0) {
         setExpandedDirs((prev) => {
           let expChanged = false;
           const next = new Set<string>();
           for (const d of prev) {
-            if (d === oldNorm) {
-              next.add(newNorm);
-              expChanged = true;
-            } else if (d.startsWith(`${oldNorm}/`)) {
-              next.add(`${newNorm}/${d.slice(oldNorm.length + 1)}`);
-              expChanged = true;
-            } else {
-              next.add(d);
+            let mapped = d;
+            for (const m of dirMoves) {
+              if (d === m.oldNorm) {
+                mapped = m.newNorm;
+                break;
+              }
+              if (d.startsWith(`${m.oldNorm}/`)) {
+                mapped = `${m.newNorm}/${d.slice(m.oldNorm.length + 1)}`;
+                break;
+              }
             }
+            if (mapped !== d) expChanged = true;
+            next.add(mapped);
           }
           return expChanged ? next : prev;
         });
@@ -1447,6 +1503,13 @@ function CanvasInner({
       await persistCanvasNow();
     },
     [projectId, persistCanvasNow]
+  );
+
+  const remapDiskNodeMetadata = useCallback(
+    async (isDir: boolean, oldPath: string, newPath: string) => {
+      await remapDiskNodesMetadata([{ isDir, oldPath, newPath }]);
+    },
+    [remapDiskNodesMetadata]
   );
 
   const handleDropFileToFolder = useCallback(
@@ -1486,6 +1549,53 @@ function CanvasInner({
       });
     },
     [projectId, projectName]
+  );
+
+  const handleBatchDelete = useCallback(
+    async (diskNodes: Node<CanvasNodeData>[], noteNodes: Node<CanvasNodeData>[]) => {
+      const topLevelDisk = filterTopLevelDiskNodes(diskNodes);
+      const topLevelPaths = topLevelDisk
+        .map((n) => n.data.filePath)
+        .filter((p): p is string => !!p);
+      const totalCount = topLevelPaths.length + noteNodes.length;
+      if (totalCount === 0) return;
+
+      let msg: string;
+      if (topLevelPaths.length === 1 && noteNodes.length === 0) {
+        const name = topLevelDisk[0].data.title || basename(topLevelPaths[0]);
+        msg = `确认将「${name}」移入系统回收站吗？`;
+      } else if (topLevelPaths.length > 0 && noteNodes.length > 0) {
+        msg = `确认将选中的 ${topLevelPaths.length} 个目录/文件移入系统回收站，并删除 ${noteNodes.length} 张便签吗？`;
+      } else if (topLevelPaths.length > 0) {
+        msg = `确认将选中的 ${topLevelPaths.length} 个目录/文件移入系统回收站吗？`;
+      } else {
+        msg = `确认删除选中的 ${noteNodes.length} 张便签吗？（仅影响 Deskflow 展示）`;
+      }
+
+      if (!window.confirm(msg)) return;
+      try {
+        if (topLevelPaths.length > 0) {
+          await ipc.fsTrash(topLevelPaths, false);
+        }
+        if (noteNodes.length > 0) {
+          for (const n of noteNodes) deleteNodeById(n.id);
+          await persistCanvasNow();
+        }
+        toast.success(
+          topLevelPaths.length > 0
+            ? noteNodes.length > 0
+              ? `已将 ${topLevelPaths.length} 项移入回收站，并删除 ${noteNodes.length} 张便签`
+              : topLevelPaths.length === 1
+              ? "已移入系统回收站"
+              : `已将 ${topLevelPaths.length} 项移入系统回收站`
+            : `已删除 ${noteNodes.length} 张便签`
+        );
+        if (topLevelPaths.length > 0) bumpFsTick();
+      } catch (e) {
+        toast.error(String(e));
+      }
+    },
+    [deleteNodeById, persistCanvasNow, bumpFsTick]
   );
 
   const handleDeleteEntry = useCallback(
@@ -1611,6 +1721,7 @@ function CanvasInner({
           id: rootId,
           type: "root",
           deletable: false,
+          selectable: false,
           position: { x: 0, y: 0 },
           data: {
             title: projectRef.current.name,
@@ -1641,6 +1752,7 @@ function CanvasInner({
             id: bindId,
             type: "bindPrompt",
             deletable: false,
+            selectable: false,
             position: { x: 0, y: 0 },
             data: { isDiskSynced: true, ...common },
           };
@@ -1874,6 +1986,7 @@ function CanvasInner({
           type: "projectInfo",
           deletable: false,
           draggable: false,
+          selectable: false,
           hidden: !showProjectInfoRef.current,
           position: { x: rootPos.x - 264 - GAP_X, y: rootPos.y + Math.round((92 - estInfoH) / 2) },
           data: {
@@ -2185,31 +2298,116 @@ function CanvasInner({
     );
   }, [nodes, setNodes]);
 
-  // Track Ctrl/Meta modifier state for Ctrl+Left-Drag move, and Escape to exit note placement mode
+  const clearSpacePan = useCallback(() => {
+    spaceHeldRef.current = false;
+    spacePanningRef.current = false;
+    spaceDidPanRef.current = false;
+    setSpacePanning(false);
+  }, []);
+
+  const clearMiddlePan = useCallback(() => {
+    if (middlePanningRef.current) {
+      middlePanningRef.current = false;
+      setMiddlePanning(false);
+    }
+  }, []);
+
+  // Track Ctrl/Meta modifier state, middle-click hand pan cleanup, and Escape cleanup
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Control" || e.key === "Meta") ctrlHeldRef.current = true;
       if (e.key === "Escape") {
-        if (placingNote) setPlacingNote(false);
-        if (dragMoveRef.current) resetCtrlDragState(true);
+        if (placingNote) {
+          setPlacingNote(false);
+          return;
+        }
+        if (dragMoveRef.current) {
+          resetCtrlDragState(true);
+          return;
+        }
+        if (
+          !renameModal &&
+          !noteModal &&
+          !diskPrompt &&
+          !archiveTarget &&
+          batchArchiveTargets.length === 0 &&
+          moveTargets.length === 0 &&
+          !useUiStore.getState().commandPaletteOpen &&
+          !useUiStore.getState().previewTarget &&
+          !document.querySelector('[role="menu"], [role="dialog"], [aria-modal="true"], [data-preview-drawer="true"]')
+        ) {
+          setNodes((nds) =>
+            nds.some((n) => n.selected) ? nds.map((n) => (n.selected ? { ...n, selected: false } : n)) : nds
+          );
+        }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === "Control" || e.key === "Meta") ctrlHeldRef.current = false;
     };
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button === 0) leftMouseDownRef.current = true;
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.button === 0) leftMouseDownRef.current = false;
+      if (e.button === 1) clearMiddlePan();
+    };
+    const onPointerMove = (e: PointerEvent) => {
+      if (middlePanningRef.current && (e.buttons & 4) === 0) {
+        clearMiddlePan();
+      }
+    };
+    const onContextMenu = () => {
+      clearMiddlePan();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        ctrlHeldRef.current = false;
+        leftMouseDownRef.current = false;
+        clearMiddlePan();
+        clearSpacePan();
+      }
+    };
     const onBlur = () => {
       ctrlHeldRef.current = false;
+      leftMouseDownRef.current = false;
+      clearMiddlePan();
+      clearSpacePan();
       if (dragMoveRef.current) resetCtrlDragState(true);
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", clearMiddlePan);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("contextmenu", onContextMenu);
     window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", clearMiddlePan);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("contextmenu", onContextMenu);
       window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [placingNote, resetCtrlDragState]);
+  }, [
+    placingNote,
+    renameModal,
+    noteModal,
+    diskPrompt,
+    archiveTarget,
+    batchArchiveTargets.length,
+    moveTargets.length,
+    resetCtrlDragState,
+    clearMiddlePan,
+    clearSpacePan,
+    setNodes,
+  ]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -2265,9 +2463,9 @@ function CanvasInner({
     setCenter(target.position.x + 132, target.position.y + 60, { zoom: 1, duration: 350 });
   }, [nodes, setNodes, setCenter]);
 
-  // Unified keyboard shortcuts for selected disk nodes (guarded against inputs, modals & menus)
+  // Unified keyboard shortcuts for selected disk nodes + Space temporary hand pan / Quick Preview
   useEffect(() => {
-    const onKey = async (e: KeyboardEvent) => {
+    const isBlocked = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName?.toLowerCase();
       if (
@@ -2278,78 +2476,123 @@ function CanvasInner({
         tag === "a" ||
         el?.isContentEditable
       ) {
-        return;
+        return true;
       }
-      if (placingNote) return;
-      if (el?.closest('[data-preview-drawer="true"]')) return;
+      if (placingNote) return true;
+      if (el?.closest('[data-preview-drawer="true"]')) return true;
       if (el && el !== document.body && containerRef.current && !containerRef.current.contains(el)) {
-        return;
+        return true;
       }
       if (
         renameModal ||
         noteModal ||
         diskPrompt ||
         archiveTarget ||
-        moveTarget ||
+        batchArchiveTargets.length > 0 ||
+        moveTargets.length > 0 ||
         useUiStore.getState().commandPaletteOpen ||
         document.querySelector('[role="menu"], [role="dialog"], [aria-modal="true"]')
       ) {
-        return;
+        return true;
       }
+      return false;
+    };
+
+    const onKeyDown = async (e: KeyboardEvent) => {
+      if (isBlocked(e)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const sel = nodesRef.current.find((n) => n.selected && n.data.filePath);
-      if (!sel || !sel.data.filePath) return;
-      const filePath = sel.data.filePath;
-      const title = sel.data.title || basename(filePath);
+
       if (e.code === "Space") {
         e.preventDefault();
-        handlePreviewNode({
-          name: title,
-          path: filePath,
-          isDir: sel.type === "folder",
-          size: sel.data.size ?? 0,
-          modified: sel.data.modified ?? null,
-          ext: sel.data.ext ?? extOf(filePath),
-          isHidden: false,
-        });
-      } else if (e.key === "F2") {
+        if (!e.repeat && !leftMouseDownRef.current) {
+          spaceHeldRef.current = true;
+          spaceDidPanRef.current = false;
+          if (canvasMouseMode === "select") {
+            spacePanningRef.current = true;
+            setSpacePanning(true);
+          }
+        }
+        return;
+      }
+
+      const selectedDisk = nodesRef.current.filter(
+        (n) => n.selected && (n.type === "folder" || n.type === "file") && n.data.filePath
+      );
+      const selectedNotes = nodesRef.current.filter((n) => n.selected && n.type === "note");
+      if (selectedDisk.length === 0) return;
+
+      if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        await handleBatchDelete(selectedDisk, selectedNotes);
+        return;
+      }
+
+      if (selectedDisk.length !== 1) return;
+      const sel = selectedDisk[0];
+      const filePath = sel.data.filePath!;
+      const title = sel.data.title || basename(filePath);
+      if (e.key === "F2") {
         e.preventDefault();
         setRenameVal(title);
         setRenameModal({ path: filePath, currentName: title });
-      } else if (e.key.toLowerCase() === "e" && (sel.type === "folder" || sel.type === "file")) {
+      } else if (e.key.toLowerCase() === "e") {
         e.preventDefault();
         const curNote = sel.data.nodeNote ?? "";
         setNoteVal(curNote);
         setNoteModal({ nodeId: sel.id, title, value: curNote });
-      } else if (e.key === "Enter" && (sel.type === "folder" || sel.type === "file")) {
+      } else if (e.key === "Enter") {
         e.preventDefault();
         if (sel.type === "folder") handleToggleExpand(filePath);
         else ipc.fsOpen(filePath).catch((err) => toast.error(String(err)));
-      } else if ((e.key === "Delete" || e.key === "Backspace") && (sel.type === "folder" || sel.type === "file")) {
-        e.preventDefault();
-        if (!window.confirm(`确认将「${title}」移入系统回收站吗？`)) return;
-        try {
-          await ipc.fsTrash([filePath], false);
-          toast.success("已移入系统回收站");
-          bumpFsTick();
-        } catch (err) {
-          toast.error(String(err));
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== "Space" || !spaceHeldRef.current) return;
+      const didPan = spaceDidPanRef.current;
+      spaceHeldRef.current = false;
+      spaceDidPanRef.current = false;
+      spacePanningRef.current = false;
+      setSpacePanning(false);
+
+      if (!didPan && !isBlocked(e)) {
+        const selectedDisk = nodesRef.current.filter(
+          (n) => n.selected && (n.type === "folder" || n.type === "file") && n.data.filePath
+        );
+        if (selectedDisk.length === 1) {
+          const entry = nodeToFsEntry(selectedDisk[0]);
+          if (entry) handlePreviewNode(entry);
         }
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      if (spaceHeldRef.current || spacePanningRef.current) {
+        clearSpacePan();
+      }
+    };
   }, [
+    canvasMouseMode,
     placingNote,
     renameModal,
     noteModal,
     diskPrompt,
     archiveTarget,
-    moveTarget,
+    batchArchiveTargets.length,
+    moveTargets.length,
     handlePreviewNode,
     handleToggleExpand,
-    bumpFsTick,
+    handleBatchDelete,
+    clearSpacePan,
   ]);
+
+  useEffect(() => {
+    if (ctxMenu) clearSpacePan();
+  }, [ctxMenu, clearSpacePan]);
 
   // OS Drag-and-drop into activeRoot
   useEffect(() => {
@@ -2790,6 +3033,23 @@ function CanvasInner({
   };
 
   const handleNodeContextMenu = (event: React.MouseEvent, node: Node<CanvasNodeData>) => {
+    if (node.selected) {
+      const selectedActionable = nodesRef.current.filter(
+        (n) => n.selected && (n.type === "folder" || n.type === "file" || n.type === "note")
+      );
+      if (selectedActionable.length >= 2) {
+        event.preventDefault();
+        event.stopPropagation();
+        setCtxMenu({
+          x: event.clientX,
+          y: event.clientY,
+          kind: "batch",
+          batchNodes: selectedActionable,
+        });
+        return;
+      }
+    }
+
     if (node.type !== "folder" && node.type !== "file") {
       if (
         (node.type === "root" || node.type === "projectInfo" || node.type === "note") &&
@@ -2802,17 +3062,11 @@ function CanvasInner({
     }
     event.preventDefault();
     event.stopPropagation();
-    const path = node.data.filePath;
-    if (!path) return;
-    const entry: FsEntry = {
-      name: node.data.title || basename(path),
-      path,
-      isDir: node.type === "folder",
-      size: node.data.size ?? 0,
-      modified: node.data.modified ?? null,
-      ext: node.data.ext ?? extOf(path),
-      isHidden: false,
-    };
+    const entry = nodeToFsEntry(node);
+    if (!entry) return;
+    if (!node.selected) {
+      setNodes((nds) => nds.map((n) => ({ ...n, selected: n.id === node.id })));
+    }
     setCtxMenu({
       x: event.clientX,
       y: event.clientY,
@@ -2824,6 +3078,29 @@ function CanvasInner({
       nodeNote: node.data.nodeNote ?? "",
       expanded: !!node.data.expanded,
     });
+  };
+
+  const handleSelectionContextMenu = (
+    event: React.MouseEvent,
+    selectedNodes: Node<CanvasNodeData>[]
+  ) => {
+    const actionable = selectedNodes.filter(
+      (n) => n.type === "folder" || n.type === "file" || n.type === "note"
+    );
+    if (actionable.length >= 2) {
+      event.preventDefault();
+      event.stopPropagation();
+      setCtxMenu({
+        x: event.clientX,
+        y: event.clientY,
+        kind: "batch",
+        batchNodes: actionable,
+      });
+    } else if (actionable.length === 1 && (actionable[0].type === "folder" || actionable[0].type === "file")) {
+      event.preventDefault();
+      event.stopPropagation();
+      handleNodeContextMenu(event, actionable[0]);
+    }
   };
 
   const handlePaneContextMenu = (event: React.MouseEvent | MouseEvent) => {
@@ -2863,6 +3140,191 @@ function CanvasInner({
 
   const buildCanvasMenuItems = (): ContextMenuItem[] => {
     if (!ctxMenu) return [];
+    if (ctxMenu.kind === "batch") {
+      const batchNodes = ctxMenu.batchNodes ?? [];
+      const folderNodes = batchNodes.filter((n) => n.type === "folder" && n.data.filePath);
+      const diskNodes = batchNodes.filter(
+        (n) => (n.type === "folder" || n.type === "file") && n.data.filePath
+      );
+      const noteNodes = batchNodes.filter((n) => n.type === "note");
+      const topLevelDisk = filterTopLevelDiskNodes(diskNodes);
+      const fileNodes = diskNodes.filter((n) => n.type === "file");
+
+      const parts: string[] = [];
+      if (folderNodes.length > 0) parts.push(`${folderNodes.length} 目录`);
+      if (fileNodes.length > 0) parts.push(`${fileNodes.length} 文件`);
+      if (noteNodes.length > 0) parts.push(`${noteNodes.length} 便签`);
+
+      const items: ContextMenuItem[] = [
+        {
+          label: `已框选 ${batchNodes.length} 项${parts.length ? `（${parts.join(" · ")}）` : ""}`,
+          disabled: true,
+          onClick: () => {},
+        },
+      ];
+
+      if (folderNodes.length > 0) {
+        items.push(
+          {
+            label: `展开选中的 ${folderNodes.length} 个目录`,
+            icon: <UnfoldVertical className="size-3.5" />,
+            dividerBefore: true,
+            onClick: () => {
+              setExpandedDirs((prev) => {
+                const next = new Set(prev);
+                for (const fn of folderNodes) {
+                  if (fn.data.filePath) next.add(normalizePath(fn.data.filePath));
+                }
+                return next;
+              });
+            },
+          },
+          {
+            label: `收起选中的 ${folderNodes.length} 个目录`,
+            icon: <FoldVertical className="size-3.5" />,
+            onClick: () => {
+              setExpandedDirs((prev) => {
+                const next = new Set(prev);
+                for (const fn of folderNodes) {
+                  if (fn.data.filePath) next.delete(normalizePath(fn.data.filePath));
+                }
+                return next;
+              });
+            },
+          }
+        );
+      }
+
+      if (diskNodes.length > 0) {
+        const allPinned = diskNodes.every((n) => !!n.data.pinned);
+        items.push({
+          label: allPinned ? `批量取消置顶（${diskNodes.length} 项）` : `批量置顶（${diskNodes.length} 项）`,
+          icon: <Pin className="size-3.5" />,
+          dividerBefore: true,
+          onClick: async () => {
+            const nextPinned = !allPinned;
+            for (const dn of diskNodes) patchNodeData(dn.id, { pinned: nextPinned });
+            toast.success(nextPinned ? `已置顶 ${diskNodes.length} 个节点` : `已取消置顶 ${diskNodes.length} 个节点`);
+            await persistCanvasNow();
+            setRelayoutTick((t) => t + 1);
+          },
+        });
+
+        if (folderNodes.length > 0) {
+          items.push({
+            label: `批量切换色调（${folderNodes.length} 个目录）`,
+            icon: <Palette className="size-3.5" />,
+            onClick: async () => {
+              const nextTint = ((folderNodes[0].data.tintIdx ?? 0) + 1) % PASTEL_TINTS.length;
+              for (const fn of folderNodes) patchNodeData(fn.id, { tintIdx: nextTint });
+              await persistCanvasNow();
+            },
+          });
+        }
+
+        const diskEntries = diskNodes
+          .map((n) => nodeToFsEntry(n))
+          .filter((e): e is FsEntry => e !== null);
+
+        items.push(
+          {
+            label: `批量归档索引（${diskEntries.length} 项）…`,
+            icon: <Archive className="size-3.5 text-[var(--accent)]" />,
+            onClick: () => {
+              setBatchArchiveNote("");
+              setBatchArchiveTags("");
+              setBatchArchiveTargets(diskEntries);
+            },
+          },
+          {
+            label: `创建关联待办（含 ${diskEntries.length} 项）`,
+            icon: <CheckSquare className="size-3.5 text-emerald-500" />,
+            onClick: async () => {
+              try {
+                const filePaths = diskEntries.filter((e) => !e.isDir).map((e) => e.path);
+                const dirNames = diskEntries.filter((e) => e.isDir).map((e) => e.name);
+                const note =
+                  dirNames.length > 0 ? `关联目录：${dirNames.join("、")}` : undefined;
+                await createTodo({
+                  title: `批量跟进 ${diskEntries.length} 项（${diskEntries[0].name} 等）`,
+                  projectId,
+                  note,
+                  files: filePaths.length > 0 ? filePaths : undefined,
+                });
+                toast.success("已创建关联待办");
+              } catch (e) {
+                toast.error(String(e));
+              }
+            },
+          },
+          {
+            label: `批量创建副本（${topLevelDisk.length} 项）`,
+            icon: <Copy className="size-3.5" />,
+            dividerBefore: true,
+            onClick: async () => {
+              const paths = topLevelDisk
+                .map((n) => n.data.filePath)
+                .filter((p): p is string => !!p);
+              let ok = 0;
+              let fail = 0;
+              for (const p of paths) {
+                try {
+                  await ipc.fsDuplicate(p);
+                  ok++;
+                } catch {
+                  fail++;
+                }
+              }
+              if (ok > 0) bumpFsTick();
+              if (fail > 0) toast.error(`已创建 ${ok} 个副本，${fail} 项失败`);
+              else toast.success(`已为 ${ok} 个项目创建副本`);
+            },
+          },
+          {
+            label: `批量移动到…（${topLevelDisk.length} 项）`,
+            icon: <FolderInput className="size-3.5" />,
+            onClick: () =>
+              setMoveTargets(
+                topLevelDisk
+                  .map((n) => nodeToFsEntry(n))
+                  .filter((e): e is FsEntry => e !== null)
+                  .map((e) => ({ name: e.name, path: e.path, isDir: e.isDir }))
+              ),
+          },
+          {
+            label: `批量复制路径（${diskEntries.length} 条）`,
+            icon: <Copy className="size-3.5" />,
+            onClick: async () => {
+              try {
+                await navigator.clipboard.writeText(diskEntries.map((e) => e.path).join("\n"));
+                toast.success(`已复制 ${diskEntries.length} 条路径`);
+              } catch (e) {
+                toast.error(String(e));
+              }
+            },
+          }
+        );
+      }
+
+      const deleteLabel =
+        topLevelDisk.length > 0 && noteNodes.length > 0
+          ? `批量删除（${topLevelDisk.length} 项回收站 · ${noteNodes.length} 张便签）`
+          : topLevelDisk.length > 0
+          ? `批量移入回收站（${topLevelDisk.length} 项）`
+          : `批量删除便签（${noteNodes.length} 张）`;
+
+      items.push({
+        label: deleteLabel,
+        icon: <Trash2 className="size-3.5" />,
+        shortcut: "Del",
+        danger: true,
+        dividerBefore: true,
+        onClick: () => handleBatchDelete(diskNodes, noteNodes),
+      });
+
+      return items;
+    }
+
     if (ctxMenu.kind === "pane") {
       return [
         {
@@ -3117,11 +3579,13 @@ function CanvasInner({
         label: "移动到…",
         icon: <FolderInput className="size-3.5" />,
         onClick: () =>
-          setMoveTarget({
-            name: entry.name,
-            path: entry.path,
-            isDir: entry.isDir,
-          }),
+          setMoveTargets([
+            {
+              name: entry.name,
+              path: entry.path,
+              isDir: entry.isDir,
+            },
+          ]),
       },
       {
         label: "复制路径",
@@ -3150,14 +3614,77 @@ function CanvasInner({
 
   const nodeTypes = useMemo(() => NODE_TYPES, []);
   const edgeTypes = useMemo(() => EDGE_TYPES, []);
+  const selectedActionableNodes = useMemo(
+    () =>
+      nodes.filter(
+        (n) => n.selected && (n.type === "folder" || n.type === "file" || n.type === "note")
+      ),
+    [nodes]
+  );
+  const selectedDiskNodes = useMemo(
+    () => selectedActionableNodes.filter((n) => n.type === "folder" || n.type === "file"),
+    [selectedActionableNodes]
+  );
+  const selectedNoteNodes = useMemo(
+    () => selectedActionableNodes.filter((n) => n.type === "note"),
+    [selectedActionableNodes]
+  );
+  const isPanMode = canvasMouseMode === "pan" || spacePanning;
+
+  const submitBatchArchive = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (batchArchiveTargets.length === 0 || batchArchiveBusy) return;
+    setBatchArchiveBusy(true);
+    const parsedTags = batchArchiveTags
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const tagsJson = JSON.stringify(parsedTags);
+    const createArchive = useArchiveStore.getState().createArchive;
+    let ok = 0;
+    let fail = 0;
+    for (const target of batchArchiveTargets) {
+      try {
+        await createArchive({
+          projectId,
+          projectName,
+          title: target.name,
+          note: batchArchiveNote.trim(),
+          tagsJson,
+          sourcePath: target.path,
+        });
+        ok++;
+      } catch {
+        fail++;
+      }
+    }
+    setBatchArchiveBusy(false);
+    setBatchArchiveTargets([]);
+    if (fail > 0) toast.error(`已建立 ${ok} 条归档索引，${fail} 条失败`);
+    else toast.success(`已为 ${ok} 个项目建立归档索引（未改动原文件）`);
+  };
 
   return (
     <CtrlDropTargetContext.Provider value={ctrlDropTargetId}>
       <div
         ref={containerRef}
+        onMouseDownCapture={(e) => {
+          if (e.button !== 1) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest(".react-flow__panel, input, textarea, select, button, a")) {
+            return;
+          }
+          e.preventDefault();
+          middlePanningRef.current = true;
+          setMiddlePanning(true);
+        }}
         className={`relative h-full w-full @container ${placingNote ? "cursor-crosshair" : ""} ${
-          !viewportReady ? "df-canvas-pending" : ""
-        }`}
+          middlePanning ? "df-canvas-panning" : ""
+        } ${spacePanning ? "df-canvas-space-hand" : ""} ${
+          canvasMouseMode === "select" && !placingNote && !spacePanning && !middlePanning
+            ? "df-canvas-select"
+            : ""
+        } ${!viewportReady ? "df-canvas-pending" : ""}`}
       >
         <PlacingNoteContext.Provider value={placingNote}>
           <ReactFlow
@@ -3169,6 +3696,9 @@ function CanvasInner({
             onEdgesChange={handleEdgesChange}
           onConnect={onConnect}
           onNodeContextMenu={handleNodeContextMenu}
+          onSelectionContextMenu={(e, selNodes) =>
+            handleSelectionContextMenu(e, selNodes as Node<CanvasNodeData>[])
+          }
           onPaneContextMenu={handlePaneContextMenu}
           onNodeClick={(_event, node) => {
             if (placingNote && (node.type === "folder" || node.type === "file" || node.type === "root")) {
@@ -3189,9 +3719,17 @@ function CanvasInner({
           onNodeDragStart={handleNodeDragStart}
           onNodeDrag={handleNodeDrag}
           onNodeDragStop={handleNodeDragStop}
-          onMoveStart={() => setCtxMenu(null)}
-          multiSelectionKeyCode={null}
-          deleteKeyCode={["Delete", "Backspace"]}
+          onMoveStart={() => {
+            setCtxMenu(null);
+            if (spacePanningRef.current) spaceDidPanRef.current = true;
+          }}
+          panOnDrag={isPanMode ? [0, 1] : [1]}
+          selectionOnDrag={!isPanMode && !placingNote}
+          nodesDraggable={!spacePanning}
+          elementsSelectable={!spacePanning}
+          selectionMode={SelectionMode.Partial}
+          multiSelectionKeyCode="Shift"
+          deleteKeyCode={selectedDiskNodes.length > 0 ? null : ["Delete", "Backspace"]}
           minZoom={0.25}
           maxZoom={2}
         >
@@ -3451,6 +3989,39 @@ function CanvasInner({
         {/* Bottom-Left Horizontal Liquid Glass Control Capsule (like Image #4) */}
         <Panel position="bottom-left" className="!m-4">
           <div className="lg-card flex items-center gap-0.5 rounded-full px-1.5 py-1">
+            <div role="group" aria-label="画布鼠标操作模式" className="flex items-center gap-0.5">
+              <Button
+                size="icon"
+                variant="ghost"
+                title="框选模式：左键拉框多选，按住中键或空格拖动画布"
+                aria-label="框选模式"
+                aria-pressed={canvasMouseMode === "select"}
+                className={
+                  canvasMouseMode === "select"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/35 hover:bg-[var(--accent-soft)] dark:text-indigo-300"
+                    : ""
+                }
+                onClick={() => setCanvasMouseMode("select")}
+              >
+                <MousePointer2 className="size-3.5" />
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                title="抓手模式：左键或中键拖动画布，按住 Shift 拉框多选"
+                aria-label="抓手拖动模式"
+                aria-pressed={canvasMouseMode === "pan"}
+                className={
+                  canvasMouseMode === "pan"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/35 hover:bg-[var(--accent-soft)] dark:text-indigo-300"
+                    : ""
+                }
+                onClick={() => setCanvasMouseMode("pan")}
+              >
+                <Hand className="size-3.5" />
+              </Button>
+            </div>
+            <span className="mx-0.5 h-3.5 w-px bg-[var(--border-subtle)]" />
             <Button size="icon" variant="ghost" title="缩小" onClick={() => zoomOut({ duration: 180 })}>
               <ZoomOut className="size-3.5" />
             </Button>
@@ -3509,12 +4080,69 @@ function CanvasInner({
           </Panel>
         )}
 
-        {/* Bottom-Center Subtle Hint Pill */}
-        <Panel position="bottom-center" className="!mb-4 hidden @[1120px]:block">
-          <div className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-surface)] px-3.5 py-1 text-[10.5px] text-[var(--text-muted)] shadow-xs backdrop-blur-md">
-            按住 {platformOs === "macos" ? "⌘" : "Ctrl"} + 左键拖拽目录/文件移入其他目录 · 双击打开 · 空格预览 · 右键更多操作
-          </div>
-        </Panel>
+        {/* Bottom-Center Batch Selection Bar or Subtle Hint Pill */}
+        {selectedActionableNodes.length >= 2 ? (
+          <Panel position="bottom-center" className="!mb-16 @[820px]:!mb-4">
+            <div
+              role="toolbar"
+              aria-label="批量操作"
+              className="lg-card flex items-center gap-2 rounded-full bg-[var(--glass-surface-strong)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] ring-1 ring-[var(--accent)]/35 shadow-md backdrop-blur-xl"
+            >
+              <span aria-live="polite" className="tabular-nums text-[var(--accent)] dark:text-indigo-300">
+                已选 {selectedActionableNodes.length} 项
+              </span>
+              <span className="hidden text-[11px] font-normal text-[var(--text-muted)] @[960px]:inline">
+                · 右键打开全部批量功能
+              </span>
+              <span className="h-3.5 w-px bg-[var(--border-subtle)]" />
+              {selectedDiskNodes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const topLevel = filterTopLevelDiskNodes(selectedDiskNodes);
+                    setMoveTargets(
+                      topLevel
+                        .map((n) => nodeToFsEntry(n))
+                        .filter((e): e is FsEntry => e !== null)
+                        .map((e) => ({ name: e.name, path: e.path, isDir: e.isDir }))
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-muted)] px-2.5 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer"
+                >
+                  <FolderInput className="size-3" />
+                  移动到…
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => handleBatchDelete(selectedDiskNodes, selectedNoteNodes)}
+                className="inline-flex items-center gap-1 rounded-full bg-red-500/12 px-2.5 py-0.5 text-[11px] text-red-700 hover:bg-red-500/20 dark:text-red-400 cursor-pointer"
+              >
+                <Trash2 className="size-3" />
+                删除
+              </button>
+              <button
+                type="button"
+                title="取消选择 (Esc)"
+                aria-label="取消选择"
+                onClick={() =>
+                  setNodes((nds) => nds.map((n) => (n.selected ? { ...n, selected: false } : n)))
+                }
+                className="flex size-5 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+          </Panel>
+        ) : (
+          <Panel position="bottom-center" className="!mb-4 hidden @[1120px]:block">
+            <div className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-surface)] px-3.5 py-1 text-[10.5px] text-[var(--text-muted)] shadow-xs backdrop-blur-md">
+              {canvasMouseMode === "select"
+                ? `左键框选 · 按住中键/空格小手拖动 · ${platformOs === "macos" ? "⌘" : "Ctrl"}+拖拽移入目录 · 右键批量操作`
+                : `左键/中键拖动 · Shift+左键框选 · ${platformOs === "macos" ? "⌘" : "Ctrl"}+拖拽移入目录 · 右键更多操作`}
+            </div>
+          </Panel>
+        )}
         </ReactFlow>
         </PlacingNoteContext.Provider>
 
@@ -3606,19 +4234,86 @@ function CanvasInner({
         </form>
       </Dialog>
 
-      {/* In-app Move dialog (never opens OS directory picker) */}
+      {/* In-app Move dialog (single & batch, never opens OS directory picker) */}
       <MoveToFolderDialog
-        open={!!moveTarget}
-        item={moveTarget}
+        open={moveTargets.length > 0}
+        items={moveTargets}
         roots={moveRoots}
-        onClose={() => setMoveTarget(null)}
-        onMoved={async (movedPaths) => {
-          if (moveTarget && movedPaths[0]) {
-            await remapDiskNodeMetadata(moveTarget.isDir, moveTarget.path, movedPaths[0]);
+        onClose={() => setMoveTargets([])}
+        onMoved={async (movedPaths, _origDir, _destDir, movedSources) => {
+          const moves = movedSources
+            .map((src, idx) =>
+              movedPaths[idx]
+                ? { isDir: src.isDir, oldPath: src.path, newPath: movedPaths[idx] }
+                : null
+            )
+            .filter((m): m is { isDir: boolean; oldPath: string; newPath: string } => m !== null);
+          if (moves.length > 0) {
+            await remapDiskNodesMetadata(moves);
           }
           bumpFsTick();
         }}
       />
+
+      {/* Batch Archive Index dialog (pure index, never copies or moves files) */}
+      <Dialog
+        open={batchArchiveTargets.length > 0}
+        onClose={batchArchiveBusy ? () => {} : () => setBatchArchiveTargets([])}
+        title={`批量归档索引（${batchArchiveTargets.length} 项）`}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={batchArchiveBusy}
+              onClick={() => setBatchArchiveTargets([])}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={batchArchiveBusy}
+              onClick={() => submitBatchArchive()}
+            >
+              {batchArchiveBusy ? "正在建立…" : "建立归档索引"}
+            </Button>
+          </>
+        }
+      >
+        <form onSubmit={submitBatchArchive} className="flex flex-col gap-3 text-xs">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/35 px-3 py-2 text-[var(--text-secondary)]">
+            <div className="font-medium text-[var(--text-primary)]">
+              仅创建索引记录，不会复制、移动或隐藏磁盘原文件
+            </div>
+            <div className="mt-1 truncate text-[11px] text-[var(--text-muted)]">
+              包含：{batchArchiveTargets.slice(0, 5).map((t) => t.name).join("、")}
+              {batchArchiveTargets.length > 5 ? ` 等 ${batchArchiveTargets.length} 项` : ""}
+            </div>
+          </div>
+          <div>
+            <label htmlFor="batch-archive-note" className="mb-1 block font-medium text-[var(--text-secondary)]">
+              统一归档说明（可选）
+            </label>
+            <Textarea
+              id="batch-archive-note"
+              rows={3}
+              value={batchArchiveNote}
+              onChange={(e) => setBatchArchiveNote(e.target.value)}
+              placeholder="填写本次批量归档的说明信息…"
+            />
+          </div>
+          <div>
+            <label htmlFor="batch-archive-tags" className="mb-1 block font-medium text-[var(--text-secondary)]">
+              标签（可选，逗号或空格分隔）
+            </label>
+            <Input
+              id="batch-archive-tags"
+              value={batchArchiveTags}
+              onChange={(e) => setBatchArchiveTags(e.target.value)}
+              placeholder="例如：定稿, 2026Q4"
+            />
+          </div>
+        </form>
+      </Dialog>
 
       {/* Archive dialog (creates index record without copying or hiding files) */}
       <ArchiveDialog

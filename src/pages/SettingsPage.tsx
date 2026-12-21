@@ -15,7 +15,7 @@ import {
   type DataLocationInfo,
 } from "@/lib/ipc";
 import { formatBytes, formatDateTime, safeJsonParse } from "@/lib/format";
-import { DEFAULT_UI_SCALE, useUiStore, type ThemeMode } from "@/stores/useUiStore";
+import { DEFAULT_UI_SCALE, useUiStore, type CanvasMouseMode, type ThemeMode } from "@/stores/useUiStore";
 import { useProjectStore } from "@/stores/useProjectStore";
 import { useFileStore } from "@/stores/useFileStore";
 import { useTodoStore } from "@/stores/useTodoStore";
@@ -33,7 +33,18 @@ const DEFAULT_STD_DIRS = [
 ];
 
 export function SettingsPage() {
-  const { theme, setTheme, uiScale, setUiScale, closeToTray, setCloseToTray, refreshDesktopSettings, platformOs } = useUiStore();
+  const {
+    theme,
+    setTheme,
+    uiScale,
+    setUiScale,
+    closeToTray,
+    setCloseToTray,
+    canvasMouseMode,
+    setCanvasMouseMode,
+    refreshDesktopSettings,
+    platformOs,
+  } = useUiStore();
   const { templates, saveTemplate, loadSnapshot } = useProjectStore();
   const { rules, setRules, loadRules } = useFileStore();
   const loadTodos = useTodoStore((s) => s.loadTodos);
@@ -299,6 +310,23 @@ export function SettingsPage() {
                   );
                 })}
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3.5">
+              <div className="min-w-[220px] flex-1">
+                <div className="font-medium text-[var(--text-primary)]">画布鼠标操作模式</div>
+                <div className="text-[12.5px] text-[var(--text-muted)]">
+                  设置项目导图画布的默认交互方式，也可在画布左下角随时切换；框选模式下按住中键或空格拖动画布
+                </div>
+              </div>
+              <LiquidTabs<CanvasMouseMode>
+                value={canvasMouseMode}
+                onChange={setCanvasMouseMode}
+                items={[
+                  { value: "select", label: "左键框选 · 中键拖动" },
+                  { value: "pan", label: "左键拖动 · Shift 框选" },
+                ]}
+              />
             </div>
 
             <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3.5">

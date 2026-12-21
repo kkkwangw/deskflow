@@ -1480,15 +1480,17 @@ export function ProjectDetailPage() {
         roots={moveRoots}
         onClose={() => setMoveTarget(null)}
         onMoved={(moved, originalDir) => {
-          setUndoStack((s) => [
-            ...s.slice(-19),
-            {
-              kind: "move",
-              movedPaths: moved,
-              originalDir,
-              label: `移动「${moveTarget?.name ?? ""}」`,
-            },
-          ]);
+          if (moved.length > 0) {
+            setUndoStack((s) => [
+              ...s.slice(-19),
+              {
+                kind: "move",
+                movedPaths: moved,
+                originalDir,
+                label: `移动「${moveTarget?.name ?? ""}」`,
+              },
+            ]);
+          }
           bumpFsTick();
         }}
       />
